@@ -736,9 +736,10 @@
             <div class="setting-group">
               <label style="font-size:11px;font-weight:700;color:var(--blue);text-transform:uppercase;">PHP Rate (1 USD =)</label>
               <div style="display:flex;align-items:center;gap:6px;">
-                <input type="number" id="php-rate" value="63.75" step="0.01" min="1" style="width:110px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="wiseSettingsChanged()" />
+                <input type="number" id="php-rate" value="63.75" step="0.01" min="1" style="width:110px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="phpRateTyped()" />
                 <span style="font-size:13px;color:var(--gray);">PHP</span>
               </div>
+              <div id="php-rate-status" style="font-size:10.5px;color:var(--gray);margin-top:3px;white-space:nowrap;">⏳ fetching live rate…</div>
             </div>
             <div class="setting-group">
               <label style="font-size:11px;font-weight:700;color:var(--blue);text-transform:uppercase;">Wise Fee %</label>
@@ -757,7 +758,7 @@
             <div style="font-size:11px;color:var(--gray);line-height:1.6;max-width:430px;">
               Send via Wise = (net + fixed fee) ÷ (1 − fee %), rounded <b>up</b> to the cent — enter it in Wise as the amount <b>you send</b>.
               Fee fitted to real USD→PHP transfers (≈ $0.92 + 0.65%), so every extra transfer costs ~$0.92: pay reimbursements in one.
-              Set the PHP rate to today's Wise rate before approving PHP expenses (it converts them to USD).
+              PHP rate fills from a live mid-market feed (Wise converts at mid-market); type to override. Approving a PHP expense converts it at this rate.
             </div>
           </div>
         </div>
@@ -1896,7 +1897,7 @@ async function expApprove(id) {
   const periodDate = getPayPeriod(periodOffset).start.toISOString().slice(0, 10);
   const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
   const usd        = r.currency === 'PHP' ? parseFloat(r.amount) / phpRate : parseFloat(r.amount);
-  const amtLabel   = expFmtAmt(r) + (r.currency === 'PHP' ? ' (≈ $' + usd.toFixed(2) + ' at ' + phpRate + ')' : '');
+  const amtLabel   = expFmtAmt(r) + (r.currency === 'PHP' ? ' (≈ $' + usd.toFixed(2) + ' at ' + phpRate + ', ' + phpRateModeLabel() + ' rate)' : '');
   const s = staffConfig.find(x => x.user_id === r.user_id);
   if (!confirm('Approve ' + (s?.display_name || 'staff') + "'s expense — " + r.description + ' — ' + amtLabel +
     '?\n\nIt will be added as a reimbursement to the pay period currently shown (' + periodDate + ' start).')) return;
@@ -1920,7 +1921,7 @@ async function expApproveAll() {
   if (!list.length) { showToast('No expenses with an amount to approve yet.'); return; }
   const totalUsd = list.reduce((sum, r) => sum + (r.currency === 'PHP' ? parseFloat(r.amount) / phpRate : parseFloat(r.amount)), 0);
   if (!confirm('Approve all ' + list.length + ' expense(s) into the ' + periodDate + ' period?\n\n' +
-    'Total ≈ $' + totalUsd.toFixed(2) + ' in reimbursements (PHP converted at ' + phpRate + ').' +
+    'Total ≈ $' + totalUsd.toFixed(2) + ' in reimbursements (PHP converted at ' + phpRate + ', ' + phpRateModeLabel() + ' rate).' +
     (skipped ? '\n\n' + skipped + ' with no amount set will be skipped.' : ''))) return;
   if (expApproveBusy) { showToast('Still approving — one moment…'); return; }
   expApproveBusy = true;
@@ -4093,10 +4094,12 @@ function wiseSend(net, feePct) {
   return Math.ceil(((net + wiseFixedFee()) / (1 - feePct)) * 100 - 1e-6) / 100;
 }
 const WISE_SETTINGS_KEY = 'dcs_tt_wise_settings_v1';
+let phpRateManual = false;   // true = admin typed a rate; live feed won't overwrite it
 function wiseSettingsChanged() {
   try {
     localStorage.setItem(WISE_SETTINGS_KEY, JSON.stringify({
       rate: document.getElementById('php-rate')?.value,
+      rateManual: phpRateManual,
       pct: document.getElementById('wise-fee-pct')?.value,
       fixed: document.getElementById('wise-fee-fixed')?.value
     }));
@@ -4108,9 +4111,89 @@ function wiseSettingsChanged() {
     const v = JSON.parse(localStorage.getItem(WISE_SETTINGS_KEY) || 'null');
     if (!v) return;
     const set = (id, x) => { const el = document.getElementById(id); if (el && x != null && x !== '') el.value = x; };
-    set('php-rate', v.rate); set('wise-fee-pct', v.pct); set('wise-fee-fixed', v.fixed);
+    phpRateManual = !!v.rateManual;
+    set('php-rate', v.rate);          // live feed replaces it below unless manual
+    set('wise-fee-pct', v.pct); set('wise-fee-fixed', v.fixed);
   } catch (e) {}
 })();
+
+// ── Live USD→PHP rate (no key; public CORS feeds; nothing user-specific sent)
+const PHP_LIVE_KEY = 'dcs_tt_php_live_v1';
+const PHP_LIVE_FEEDS = [
+  { name: 'ECB via Frankfurter', url: 'https://api.frankfurter.dev/v1/latest?from=USD&to=PHP',
+    read: d => ({ rate: d && d.rates && d.rates.PHP, asOf: d && d.date }) },
+  { name: 'ExchangeRate-API', url: 'https://open.er-api.com/v6/latest/USD',
+    read: d => ({ rate: d && d.rates && d.rates.PHP, asOf: d && d.time_last_update_utc }) }
+];
+let phpLive = null;       // { rate, source, asOf, fetchedAt }
+let phpLiveFailed = false;
+function phpRateTyped() {
+  phpRateManual = true;
+  phpRateStatusRender();
+  wiseSettingsChanged();
+}
+function phpRateUseLive() {
+  phpRateManual = false;
+  fetchPhpRate(true);
+}
+function phpRateStatusRender() {
+  const el = document.getElementById('php-rate-status');
+  if (!el) return;
+  const cur = document.getElementById('php-rate')?.value;
+  const btn = (label) => ` <a href="#" onclick="phpRateUseLive();return false;" style="color:var(--blue);">${label}</a>`;
+  if (!phpLive) {
+    el.innerHTML = phpLiveFailed
+      ? `⚠ Live rate unavailable — using ${escAttr(cur || '')}${btn('↻ retry')}`
+      : '⏳ fetching live rate…';
+    return;
+  }
+  const when = phpLive.asOf ? (() => { const d = new Date(phpLive.asOf); return isNaN(d) ? String(phpLive.asOf) : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); })() : '';
+  const src = escAttr(phpLive.source) + (when ? ' · ' + escAttr(when) : '');
+  el.innerHTML = phpRateManual
+    ? `✎ Manual — live is ${phpLive.rate.toFixed(2)}${btn('↻ use live')}`
+    : `<span style="color:#1B5E20;font-weight:700;">🟢 Live</span> ${phpLive.rate.toFixed(2)} · <span title="${src}">${src}</span>${btn('↻')}`;
+}
+function phpRateApplyLive() {
+  if (!phpLive || phpRateManual) { phpRateStatusRender(); return; }
+  const el = document.getElementById('php-rate');
+  const next = phpLive.rate.toFixed(2);
+  const changed = el && el.value !== next;
+  if (el) el.value = next;
+  phpRateStatusRender();
+  try {
+    const v = JSON.parse(localStorage.getItem(WISE_SETTINGS_KEY) || '{}');
+    v.rate = next; v.rateManual = false;
+    localStorage.setItem(WISE_SETTINGS_KEY, JSON.stringify(v));
+  } catch (e) {}
+  // Re-render only if the Pay Period table has already been drawn.
+  if (changed && document.querySelector('#pay-table-body tr')) renderPayPeriod(true);
+}
+async function fetchPhpRate(force) {
+  if (!force) {
+    try {
+      const c = JSON.parse(localStorage.getItem(PHP_LIVE_KEY) || 'null');
+      if (c && c.rate && Date.now() - c.fetchedAt < 3600000) { phpLive = c; phpRateApplyLive(); return; }
+    } catch (e) {}
+  }
+  for (const f of PHP_LIVE_FEEDS) {
+    try {
+      const res = await fetch(f.url, { cache: 'no-store' });
+      if (!res.ok) continue;
+      const got = f.read(await res.json());
+      const rate = Number(got.rate);
+      if (!(rate > 30 && rate < 120)) continue;
+      phpLive = { rate, source: f.name, asOf: got.asOf || null, fetchedAt: Date.now() };
+      phpLiveFailed = false;
+      try { localStorage.setItem(PHP_LIVE_KEY, JSON.stringify(phpLive)); } catch (e) {}
+      phpRateApplyLive();
+      return;
+    } catch (e) { console.warn('[php-rate] feed failed:', f.name, e && e.message); }
+  }
+  phpLiveFailed = true;
+  phpRateStatusRender();
+}
+fetchPhpRate(false);
+function phpRateModeLabel() { return phpRateManual ? 'manual' : (phpLive ? 'live' : 'saved'); }
 // Net amounts of each separate Wise transfer for one PH person: the main
 // pay, then each positive adjustment — except 2+ reimbursements go as one.
 function wiseTransferNets(baseNet, myAdjs) {
