@@ -263,6 +263,14 @@
        that opens the Add Adjustment modal for any .add-adj-btn, and the
        row's ✓ Approve button once borrowed that class for styling — so
        approving a timesheet ALSO popped the adjustment modal. */
+    /* 🔒 Paid & locked period (migration 105): edit controls go inert. */
+    #tab-payperiod.pp-locked .inline-hours,
+    #tab-payperiod.pp-locked .add-adj-btn,
+    #tab-payperiod.pp-locked .adj-row-controls,
+    #tab-payperiod.pp-locked .pp-approve-btn,
+    #tab-payperiod.pp-locked #pp-add-adj-btn { pointer-events: none; opacity: 0.35; }
+    #pp-lock-banner { display: none; margin: 0 0 12px; padding: 10px 14px; border-radius: 8px; background: #FFF8E1; border: 1px solid #FFE082; color: #6D4C00; font-size: 13px; }
+    #tab-payperiod.pp-locked #pp-lock-banner { display: block; }
     .add-adj-btn, .pp-approve-btn { padding: 3px 10px; border: 1px dashed var(--border); border-radius: 12px; background: var(--white); font-size: 11px; font-weight: 700; color: var(--blue); cursor: pointer; }
     .ts-view-btn { padding: 2px 7px; border: 1px solid var(--border); border-radius: 10px; background: var(--white); font-size: 12px; line-height: 1; cursor: pointer; vertical-align: middle; }
     .ts-view-btn:hover { background: #EEF4FB; border-color: var(--blue); }
@@ -726,9 +734,12 @@
           </div>
           <button class="btn-period" onclick="changePeriod(1)">Next ▶</button>
           <button class="btn-gold" onclick="exportWiseCSV()" id="wise-export-btn">⬇ Export to Wise</button>
-          <button class="btn-gold" onclick="openAdjModal()">+ Adjustment</button>
+          <button class="btn-gold" onclick="openAdjModal()" id="pp-add-adj-btn">+ Adjustment</button>
           <button class="btn-secondary" onclick="printPeriodTimesheets()" id="print-ts-btn" title="Print every SUBMITTED or APPROVED timesheet in the shown pay period — one page per person">🖨 Print Timesheets</button>
+          <button class="btn-secondary" onclick="ppToggleLock()" id="pp-lock-btn" title="Mark this payroll as paid & closed — blocks every edit / delete in this period (everyone, admins too) until unlocked">🔒 Lock period</button>
+          <button class="btn-secondary" onclick="ppLockAllBefore()" id="pp-lock-before-btn" title="Lock every pay period BEFORE the one shown (this one stays as it is)">🔒 Lock all earlier</button>
         </div>
+        <div id="pp-lock-banner"></div>
 
         <!-- Wise / PHP Settings Bar -->
         <div class="card" style="margin-bottom:16px; padding:16px 20px;">
@@ -1895,6 +1906,7 @@ async function expApprove(id) {
   const r = expPendingCache.find(x => x.id === id);
   if (!r) return;
   const periodDate = getPayPeriod(periodOffset).start.toISOString().slice(0, 10);
+  if (ppIsLocked(periodDate)) { showToast('🔒 The shown pay period is locked — go to an open period to approve into.'); return; }
   const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
   const usd        = r.currency === 'PHP' ? parseFloat(r.amount) / phpRate : parseFloat(r.amount);
   const amtLabel   = expFmtAmt(r) + (r.currency === 'PHP' ? ' (≈ $' + usd.toFixed(2) + ' at ' + phpRate + ', ' + phpRateModeLabel() + ' rate)' : '');
@@ -1915,6 +1927,7 @@ async function expApprove(id) {
 // period. Rows still at 0 (un-filled "📎 One per file") are skipped.
 async function expApproveAll() {
   const periodDate = getPayPeriod(periodOffset).start.toISOString().slice(0, 10);
+  if (ppIsLocked(periodDate)) { showToast('🔒 The shown pay period is locked — go to an open period to approve into.'); return; }
   const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
   const list    = expPendingCache.filter(r => parseFloat(r.amount) > 0);
   const skipped = expPendingCache.length - list.length;
@@ -3708,6 +3721,65 @@ const ppCache = new Map();
 const PP_CACHE_TTL = 60000;   // 60s
 let   ppRenderToken = 0;
 
+// ── 🔒 Paid & closed periods (migration 105) ─────────────────────────
+// Server triggers enforce the lock; the UI just makes it obvious and inert.
+let ppLocks = null;          // Map period_start → lock row (null = not loaded)
+async function ppLocksLoad() {
+  const { data, error } = await db.from('pay_period_locks').select('*');
+  if (error) { console.warn('[pp-lock] load failed (migration 105 run?):', error.message); ppLocks = ppLocks || new Map(); return; }
+  ppLocks = new Map((data || []).map(r => [r.period_start, r]));
+}
+function ppIsLocked(periodDate) { return !!(ppLocks && ppLocks.get(periodDate)); }
+function ppApplyLockUI(periodDate) {
+  const tab = document.getElementById('tab-payperiod');
+  const lock = ppLocks && ppLocks.get(periodDate);
+  if (tab) tab.classList.toggle('pp-locked', !!lock);
+  const btn = document.getElementById('pp-lock-btn');
+  if (btn) btn.textContent = lock ? '🔓 Unlock period' : '🔒 Lock period';
+  const ban = document.getElementById('pp-lock-banner');
+  if (ban) ban.innerHTML = lock
+    ? '🔒 <b>Paid &amp; locked</b> since ' + new Date(lock.locked_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) +
+      ' — hours, shifts, adjustments, reimbursements and approvals in this period can\'t be changed or deleted. Export / print / 📋 still work. Click <b>🔓 Unlock period</b> to edit.'
+    : '';
+  document.querySelectorAll('#pay-table-body .inline-hours').forEach(i => { i.readOnly = !!lock; });
+}
+async function ppToggleLock() {
+  const period = getPayPeriod(periodOffset);
+  const periodDate = period.start.toISOString().slice(0, 10);
+  if (!ppLocks) await ppLocksLoad();
+  if (ppIsLocked(periodDate)) {
+    if (!confirm('Unlock ' + fmtPeriod(period) + '?\n\nThis payroll was marked paid. Unlocking allows edits and deletions again — lock it again when you\'re done.')) return;
+    const { error } = await db.from('pay_period_locks').delete().eq('period_start', periodDate);
+    if (error) { showToast('Unlock failed: ' + error.message); return; }
+    showToast('🔓 Unlocked ' + fmtPeriod(period) + '.');
+  } else {
+    if (!confirm('Lock ' + fmtPeriod(period) + ' as paid & closed?\n\nNo one (admins included) can change or delete hours, shifts, adjustments, reimbursements or approvals in this period until it\'s unlocked.')) return;
+    const { error } = await db.from('pay_period_locks').insert({ period_start: periodDate, locked_by: currentUser.id });
+    if (error) { showToast('Lock failed: ' + error.message); return; }
+    showToast('🔒 Locked ' + fmtPeriod(period) + '.');
+  }
+  await ppLocksLoad();
+  ppApplyLockUI(periodDate);
+}
+async function ppLockAllBefore() {
+  const shown = getPayPeriod(periodOffset);
+  if (!ppLocks) await ppLocksLoad();
+  const starts = [];
+  for (let off = periodOffset - 1; ; off--) {
+    const p = getPayPeriod(off);
+    if (p.start < PAY_ANCHOR) break;
+    const d = p.start.toISOString().slice(0, 10);
+    if (!ppIsLocked(d)) starts.push(d);
+  }
+  if (!starts.length) { showToast('Every period before ' + fmtPeriod(shown) + ' is already locked.'); return; }
+  if (!confirm('Lock ' + starts.length + ' pay period(s) before ' + fmtPeriod(shown) + ' as paid & closed?\n\n(' + starts[starts.length - 1] + ' … ' + starts[0] + ')\n\nThe period shown now stays as it is.')) return;
+  const { error } = await db.from('pay_period_locks').upsert(
+    starts.map(d => ({ period_start: d, locked_by: currentUser.id })), { onConflict: 'period_start', ignoreDuplicates: true });
+  if (error) { showToast('Lock failed: ' + error.message); return; }
+  await ppLocksLoad();
+  showToast('🔒 Locked ' + starts.length + ' earlier period(s).');
+}
+
 async function renderPayPeriod(useCache) {
   const period     = getPayPeriod(periodOffset);
   const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
@@ -3722,6 +3794,8 @@ async function renderPayPeriod(useCache) {
   // 💸 pending expense approvals (migration 42) — non-blocking; keep on every
   // render so the card's "→ <shown period>" target label stays accurate on nav.
   expApprovalsLoad();
+  if (ppLocks) ppApplyLockUI(periodDate);
+  else ppLocksLoad().then(() => ppApplyLockUI(getPayPeriod(periodOffset).start.toISOString().slice(0, 10)));
 
   const token = ++ppRenderToken;
 
@@ -3991,6 +4065,7 @@ async function renderPayPeriod(useCache) {
   }
 
   tbody.innerHTML = rows.join('');
+  ppApplyLockUI(periodDate);
 
   // Wire inline-hours editing + Wise-memo copy + inline add-adjustment once —
   // delegation survives innerHTML swaps.
@@ -4052,6 +4127,9 @@ async function saveManualHoursForStaff(uid, hrs, period) {
 async function onPayHoursChange(e) {
   const input = e.target.closest('.inline-hours');
   if (!input) return;
+  if (ppIsLocked(getPayPeriod(periodOffset).start.toISOString().slice(0, 10))) {
+    showToast('🔒 This pay period is locked — unlock it to edit.'); renderPayPeriod(true); return;
+  }
   const uid = input.dataset.uid;
   let hrs = parseFloat(input.value);
   if (isNaN(hrs) || hrs < 0) hrs = 0;
