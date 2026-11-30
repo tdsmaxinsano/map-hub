@@ -3940,8 +3940,15 @@ async function renderPayPeriod(useCache) {
         </tr>`;
     }
 
-    // One sendable sub-row per positive adjustment, right under the person.
-    html += posAdjs.map(a => renderAdjSubRow(a, isPH, period, feePct, phpRate)).join('');
+    // One sub-row per positive adjustment, right under the person. When a
+    // person has 2+ reimbursements they're listed (with their description)
+    // and summed into ONE sendable subtotal row — pay them in one transfer.
+    const reimbs = posAdjs.filter(a => a.kind === 'reimbursement');
+    const others = posAdjs.filter(a => a.kind !== 'reimbursement');
+    const groupReimbs = reimbs.length >= 2;
+    html += reimbs.map(a => renderAdjSubRow(a, isPH, period, feePct, phpRate, groupReimbs)).join('');
+    if (groupReimbs) html += renderReimbSubtotalRow(reimbs, isPH, period, feePct, phpRate);
+    html += others.map(a => renderAdjSubRow(a, isPH, period, feePct, phpRate)).join('');
     return html;
   });
 
@@ -4076,13 +4083,18 @@ function buildAdjMemo(period, note, amount) {
 }
 
 // Renders one sendable adjustment sub-row beneath a person's main row.
-function renderAdjSubRow(a, isPH, period, feePct, phpRate) {
+// `grouped` = part of a reimbursement subtotal: the row still shows its
+// amounts but has no send/copy — the subtotal row below is what gets paid.
+function renderAdjSubRow(a, isPH, period, feePct, phpRate, grouped) {
   const amt   = Math.abs(parseFloat(a.amount));
   const label = a.kind === 'reimbursement' ? 'Reimbursement' : (a.note || 'Bonus');
-  // Reference line: original peso spend for reimbursements.
+  // Reference line: what it was for + original peso spend for reimbursements.
   let ref = '';
-  if (a.kind === 'reimbursement' && a.original_currency === 'PHP' && a.original_amount != null) {
-    ref = `₱${Number(a.original_amount).toLocaleString()} ≈ $${amt.toFixed(2)}`;
+  if (a.kind === 'reimbursement') {
+    const desc = String(a.note || '').replace(/^Expense:\s*/i, '').trim();
+    const peso = (a.original_currency === 'PHP' && a.original_amount != null)
+      ? `₱${Number(a.original_amount).toLocaleString()} ≈ $${amt.toFixed(2)}` : '';
+    ref = [desc ? escAttr(desc) : '', peso].filter(Boolean).join(' · ');
   } else if (a.note) {
     ref = a.note;
   }
@@ -4097,6 +4109,22 @@ function renderAdjSubRow(a, isPH, period, feePct, phpRate) {
   const nameCell = `<td class="name-cell adj-name">↳ ${label}${ref ? `<br/><span style="font-size:10px;color:var(--gray);font-weight:400;">${ref}${receiptLink}</span>` : receiptLink}${controls}</td>`;
   const adjChip  = `<td><span class="adj-chip adj-pos">+$${amt.toFixed(2)}</span></td>`;
 
+  if (isPH && grouped) {
+    const toSend = amt / (1 - feePct);
+    return `
+      <tr class="adj-subrow">
+        ${nameCell}
+        <td></td>
+        <td>—</td>
+        <td>—</td>
+        <td>—</td>
+        ${adjChip}
+        <td style="color:var(--gray);">$${amt.toFixed(2)}</td>
+        <td></td>
+        <td style="color:var(--gray);font-size:12px;" title="Included in the reimbursement subtotal below — send that one">$${toSend.toFixed(2)} <span style="font-size:10px;">→ Σ</span></td>
+        <td style="color:var(--gray);font-size:12px;">≈ ${Math.round(amt * phpRate).toLocaleString()} PHP</td>
+      </tr>`;
+  }
   if (isPH) {
     const toSend  = amt / (1 - feePct);
     const wiseFee = toSend - amt;
@@ -4124,8 +4152,47 @@ function renderAdjSubRow(a, isPH, period, feePct, phpRate) {
       <td>—</td>
       <td>—</td>
       ${adjChip}
+      <td${grouped ? ' style="color:var(--gray);"' : ''}>${grouped ? '' : '<strong>'}$${amt.toFixed(2)}${grouped ? '' : '</strong>'}</td>
+      <td colspan="3" style="color:var(--gray);font-size:12px;">${grouped ? 'In the subtotal below' : 'Direct payment'}</td>
+    </tr>`;
+}
+
+// One combined, sendable row for a person's 2+ reimbursements.
+function renderReimbSubtotalRow(reimbs, isPH, period, feePct, phpRate) {
+  const amt = Math.round(reimbs.reduce((sum, a) => sum + Math.abs(parseFloat(a.amount)), 0) * 100) / 100;
+  const peso = reimbs.every(a => a.original_currency === 'PHP' && a.original_amount != null)
+    ? reimbs.reduce((sum, a) => sum + Number(a.original_amount), 0) : null;
+  const nameCell = `<td class="name-cell adj-name" style="font-weight:800;">↳ Σ ${reimbs.length} reimbursements — pay as one` +
+    (peso != null ? `<br/><span style="font-size:10px;color:var(--gray);font-weight:400;">₱${(Math.round(peso * 100) / 100).toLocaleString()} spent ≈ $${amt.toFixed(2)}</span>` : '') + `</td>`;
+  const style = 'background:#F1F8E9;border-top:2px solid #C5E1A5;';
+  if (isPH) {
+    const toSend  = amt / (1 - feePct);
+    const wiseFee = toSend - amt;
+    const memo    = buildAdjMemo(period, 'Reimbursements', amt);
+    return `
+      <tr class="adj-subrow" style="${style}">
+        ${nameCell}
+        <td></td>
+        <td></td>
+        <td></td>
+        <td></td>
+        <td><span class="adj-chip adj-pos">+$${amt.toFixed(2)}</span></td>
+        <td><strong>$${amt.toFixed(2)}</strong></td>
+        <td style="color:var(--red);font-size:12px;">~$${wiseFee.toFixed(2)}</td>
+        <td style="font-weight:800;color:var(--green);">$${toSend.toFixed(2)} <button type="button" class="wise-memo-copy" data-memo="${memo}" title="Copy: ${memo}">📋</button></td>
+        <td style="color:var(--gray);font-size:12px;">≈ ${Math.round(amt * phpRate).toLocaleString()} PHP</td>
+      </tr>`;
+  }
+  return `
+    <tr class="adj-subrow" style="${style}">
+      ${nameCell}
+      <td></td>
+      <td></td>
+      <td></td>
+      <td></td>
+      <td><span class="adj-chip adj-pos">+$${amt.toFixed(2)}</span></td>
       <td><strong>$${amt.toFixed(2)}</strong></td>
-      <td colspan="3" style="color:var(--gray);font-size:12px;">Direct payment</td>
+      <td colspan="3" style="color:var(--gray);font-size:12px;">Direct payment (one)</td>
     </tr>`;
 }
 function fallbackCopyMemo(text, done) {
