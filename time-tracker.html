@@ -736,19 +736,29 @@
             <div class="setting-group">
               <label style="font-size:11px;font-weight:700;color:var(--blue);text-transform:uppercase;">PHP Rate (1 USD =)</label>
               <div style="display:flex;align-items:center;gap:6px;">
-                <input type="number" id="php-rate" value="59.69" step="0.01" min="1" style="width:110px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="renderPayPeriod(true)" />
+                <input type="number" id="php-rate" value="63.75" step="0.01" min="1" style="width:110px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="phpRateTyped()" />
                 <span style="font-size:13px;color:var(--gray);">PHP</span>
               </div>
+              <div id="php-rate-status" style="font-size:10.5px;color:var(--gray);margin-top:3px;white-space:nowrap;">⏳ fetching live rate…</div>
             </div>
             <div class="setting-group">
               <label style="font-size:11px;font-weight:700;color:var(--blue);text-transform:uppercase;">Wise Fee %</label>
               <div style="display:flex;align-items:center;gap:6px;">
-                <input type="number" id="wise-fee-pct" value="1.10" step="0.01" min="0" max="10" style="width:90px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="renderPayPeriod(true)" />
+                <input type="number" id="wise-fee-pct" value="0.65" step="0.01" min="0" max="10" style="width:90px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="wiseSettingsChanged()" />
                 <span style="font-size:13px;color:var(--gray);">%</span>
               </div>
             </div>
-            <div style="font-size:11px;color:var(--gray);line-height:1.6;">
-              PHP rate is for reference only.<br/>Wise fee is estimated — actual appears in Wise on upload.
+            <div class="setting-group">
+              <label style="font-size:11px;font-weight:700;color:var(--blue);text-transform:uppercase;">+ Fixed fee / transfer</label>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span style="font-size:13px;color:var(--gray);">$</span>
+                <input type="number" id="wise-fee-fixed" value="0.92" step="0.01" min="0" max="20" style="width:80px;padding:8px 10px;border:1.5px solid var(--border);border-radius:6px;font-size:14px;font-weight:700;" oninput="wiseSettingsChanged()" />
+              </div>
+            </div>
+            <div style="font-size:11px;color:var(--gray);line-height:1.6;max-width:430px;">
+              Send via Wise = (net + fixed fee) ÷ (1 − fee %), rounded <b>up</b> to the cent — enter it in Wise as the amount <b>you send</b>.
+              Fee fitted to real USD→PHP transfers (≈ $0.92 + 0.65%), so every extra transfer costs ~$0.92: pay reimbursements in one.
+              PHP rate fills from a live mid-market feed (Wise converts at mid-market); type to override. Approving a PHP expense converts it at this rate.
             </div>
           </div>
         </div>
@@ -1885,9 +1895,9 @@ async function expApprove(id) {
   const r = expPendingCache.find(x => x.id === id);
   if (!r) return;
   const periodDate = getPayPeriod(periodOffset).start.toISOString().slice(0, 10);
-  const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 59.69);
+  const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
   const usd        = r.currency === 'PHP' ? parseFloat(r.amount) / phpRate : parseFloat(r.amount);
-  const amtLabel   = expFmtAmt(r) + (r.currency === 'PHP' ? ' (≈ $' + usd.toFixed(2) + ' at ' + phpRate + ')' : '');
+  const amtLabel   = expFmtAmt(r) + (r.currency === 'PHP' ? ' (≈ $' + usd.toFixed(2) + ' at ' + phpRate + ', ' + phpRateModeLabel() + ' rate)' : '');
   const s = staffConfig.find(x => x.user_id === r.user_id);
   if (!confirm('Approve ' + (s?.display_name || 'staff') + "'s expense — " + r.description + ' — ' + amtLabel +
     '?\n\nIt will be added as a reimbursement to the pay period currently shown (' + periodDate + ' start).')) return;
@@ -1905,13 +1915,13 @@ async function expApprove(id) {
 // period. Rows still at 0 (un-filled "📎 One per file") are skipped.
 async function expApproveAll() {
   const periodDate = getPayPeriod(periodOffset).start.toISOString().slice(0, 10);
-  const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 59.69);
+  const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
   const list    = expPendingCache.filter(r => parseFloat(r.amount) > 0);
   const skipped = expPendingCache.length - list.length;
   if (!list.length) { showToast('No expenses with an amount to approve yet.'); return; }
   const totalUsd = list.reduce((sum, r) => sum + (r.currency === 'PHP' ? parseFloat(r.amount) / phpRate : parseFloat(r.amount)), 0);
   if (!confirm('Approve all ' + list.length + ' expense(s) into the ' + periodDate + ' period?\n\n' +
-    'Total ≈ $' + totalUsd.toFixed(2) + ' in reimbursements (PHP converted at ' + phpRate + ').' +
+    'Total ≈ $' + totalUsd.toFixed(2) + ' in reimbursements (PHP converted at ' + phpRate + ', ' + phpRateModeLabel() + ' rate).' +
     (skipped ? '\n\n' + skipped + ' with no amount set will be skipped.' : ''))) return;
   if (expApproveBusy) { showToast('Still approving — one moment…'); return; }
   expApproveBusy = true;
@@ -3700,8 +3710,8 @@ let   ppRenderToken = 0;
 
 async function renderPayPeriod(useCache) {
   const period     = getPayPeriod(periodOffset);
-  const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 59.69);
-  const feePct     = parseFloat(document.getElementById('wise-fee-pct')?.value || 1.10) / 100;
+  const phpRate    = parseFloat(document.getElementById('php-rate')?.value || 63.75);
+  const feePct     = parseFloat(document.getElementById('wise-fee-pct')?.value || 0.65) / 100;
   const periodDate = period.start.toISOString().slice(0, 10);
 
   // Instant frame update — label + sub change synchronously so a Prev/Next
@@ -3840,7 +3850,11 @@ async function renderPayPeriod(useCache) {
   // "Total to Send via Wise" footer always reflects the true payroll figure.
   allActive.forEach(s => {
     const c = computeStaff(s);
-    if (c.isPH) { grandPhTotal += c.netPay; grandWise += c.netPay / (1 - feePct); }
+    if (c.isPH) {
+      grandPhTotal += c.netPay;
+      const negTotal = (c.myAdjs || []).filter(a => parseFloat(a.amount) < 0).reduce((sum, a) => sum + parseFloat(a.amount), 0);
+      wiseTransferNets(c.earned + negTotal, c.myAdjs).forEach(n => { grandWise += wiseSend(n, feePct); });
+    }
     else        { grandUsTotal += c.netPay; }
   });
 
@@ -3901,7 +3915,7 @@ async function renderPayPeriod(useCache) {
     let html;
     if (isPH) {
       // DCS absorbs fee — send enough so staff receives exactly baseNet
-      const toSend  = baseNet / (1 - feePct);
+      const toSend  = wiseSend(baseNet, feePct);
       const wiseFee = toSend - baseNet;
       const phpAmt  = baseNet * phpRate;
       const memo    = buildWiseMemo(period, hrs, s.hourly_rate);
@@ -4069,6 +4083,129 @@ function onPayHoursKeydown(e) {
 function mmdd(d) {
   return d.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit', timeZone: ADMIN_TZ }).replace('/', '');
 }
+// Wise USD→PHP pricing: fee = fixed + pct × amount sent. To have the
+// recipient get `net` (USD-equivalent), send (net + fixed) / (1 − pct).
+function wiseFixedFee() {
+  const v = parseFloat(document.getElementById('wise-fee-fixed')?.value);
+  return isFinite(v) && v >= 0 ? v : 0.92;
+}
+function wiseSend(net, feePct) {
+  if (!(net > 0)) return 0;
+  return Math.ceil(((net + wiseFixedFee()) / (1 - feePct)) * 100 - 1e-6) / 100;
+}
+const WISE_SETTINGS_KEY = 'dcs_tt_wise_settings_v1';
+let phpRateManual = false;   // true = admin typed a rate; live feed won't overwrite it
+function wiseSettingsChanged() {
+  try {
+    localStorage.setItem(WISE_SETTINGS_KEY, JSON.stringify({
+      rate: document.getElementById('php-rate')?.value,
+      rateManual: phpRateManual,
+      pct: document.getElementById('wise-fee-pct')?.value,
+      fixed: document.getElementById('wise-fee-fixed')?.value
+    }));
+  } catch (e) {}
+  renderPayPeriod(true);
+}
+(function wiseSettingsRestore() {
+  try {
+    const v = JSON.parse(localStorage.getItem(WISE_SETTINGS_KEY) || 'null');
+    if (!v) return;
+    const set = (id, x) => { const el = document.getElementById(id); if (el && x != null && x !== '') el.value = x; };
+    phpRateManual = !!v.rateManual;
+    set('php-rate', v.rate);          // live feed replaces it below unless manual
+    set('wise-fee-pct', v.pct); set('wise-fee-fixed', v.fixed);
+  } catch (e) {}
+})();
+
+// ── Live USD→PHP rate (no key; public CORS feeds; nothing user-specific sent)
+const PHP_LIVE_KEY = 'dcs_tt_php_live_v1';
+const PHP_LIVE_FEEDS = [
+  { name: 'ECB via Frankfurter', url: 'https://api.frankfurter.dev/v1/latest?from=USD&to=PHP',
+    read: d => ({ rate: d && d.rates && d.rates.PHP, asOf: d && d.date }) },
+  { name: 'ExchangeRate-API', url: 'https://open.er-api.com/v6/latest/USD',
+    read: d => ({ rate: d && d.rates && d.rates.PHP, asOf: d && d.time_last_update_utc }) }
+];
+let phpLive = null;       // { rate, source, asOf, fetchedAt }
+let phpLiveFailed = false;
+function phpRateTyped() {
+  phpRateManual = true;
+  phpRateStatusRender();
+  wiseSettingsChanged();
+}
+function phpRateUseLive() {
+  phpRateManual = false;
+  fetchPhpRate(true);
+}
+function phpRateStatusRender() {
+  const el = document.getElementById('php-rate-status');
+  if (!el) return;
+  const cur = document.getElementById('php-rate')?.value;
+  const btn = (label) => ` <a href="#" onclick="phpRateUseLive();return false;" style="color:var(--blue);">${label}</a>`;
+  if (!phpLive) {
+    el.innerHTML = phpLiveFailed
+      ? `⚠ Live rate unavailable — using ${escAttr(cur || '')}${btn('↻ retry')}`
+      : '⏳ fetching live rate…';
+    return;
+  }
+  const when = phpLive.asOf ? (() => { const d = new Date(phpLive.asOf); return isNaN(d) ? String(phpLive.asOf) : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); })() : '';
+  const src = escAttr(phpLive.source) + (when ? ' · ' + escAttr(when) : '');
+  el.innerHTML = phpRateManual
+    ? `✎ Manual — live is ${phpLive.rate.toFixed(2)}${btn('↻ use live')}`
+    : `<span style="color:#1B5E20;font-weight:700;">🟢 Live</span> ${phpLive.rate.toFixed(2)} · <span title="${src}">${src}</span>${btn('↻')}`;
+}
+function phpRateApplyLive() {
+  if (!phpLive || phpRateManual) { phpRateStatusRender(); return; }
+  const el = document.getElementById('php-rate');
+  const next = phpLive.rate.toFixed(2);
+  const changed = el && el.value !== next;
+  if (el) el.value = next;
+  phpRateStatusRender();
+  try {
+    const v = JSON.parse(localStorage.getItem(WISE_SETTINGS_KEY) || '{}');
+    v.rate = next; v.rateManual = false;
+    localStorage.setItem(WISE_SETTINGS_KEY, JSON.stringify(v));
+  } catch (e) {}
+  // Re-render only if the Pay Period table has already been drawn.
+  if (changed && document.querySelector('#pay-table-body tr')) renderPayPeriod(true);
+}
+async function fetchPhpRate(force) {
+  if (!force) {
+    try {
+      const c = JSON.parse(localStorage.getItem(PHP_LIVE_KEY) || 'null');
+      if (c && c.rate && Date.now() - c.fetchedAt < 3600000) { phpLive = c; phpRateApplyLive(); return; }
+    } catch (e) {}
+  }
+  for (const f of PHP_LIVE_FEEDS) {
+    try {
+      const res = await fetch(f.url, { cache: 'no-store' });
+      if (!res.ok) continue;
+      const got = f.read(await res.json());
+      const rate = Number(got.rate);
+      if (!(rate > 30 && rate < 120)) continue;
+      phpLive = { rate, source: f.name, asOf: got.asOf || null, fetchedAt: Date.now() };
+      phpLiveFailed = false;
+      try { localStorage.setItem(PHP_LIVE_KEY, JSON.stringify(phpLive)); } catch (e) {}
+      phpRateApplyLive();
+      return;
+    } catch (e) { console.warn('[php-rate] feed failed:', f.name, e && e.message); }
+  }
+  phpLiveFailed = true;
+  phpRateStatusRender();
+}
+fetchPhpRate(false);
+function phpRateModeLabel() { return phpRateManual ? 'manual' : (phpLive ? 'live' : 'saved'); }
+// Net amounts of each separate Wise transfer for one PH person: the main
+// pay, then each positive adjustment — except 2+ reimbursements go as one.
+function wiseTransferNets(baseNet, myAdjs) {
+  const pos = (myAdjs || []).filter(a => parseFloat(a.amount) > 0);
+  const reimbs = pos.filter(a => a.kind === 'reimbursement');
+  const out = [baseNet];
+  if (reimbs.length >= 2) out.push(reimbs.reduce((sum, a) => sum + Math.abs(parseFloat(a.amount)), 0));
+  else reimbs.forEach(a => out.push(Math.abs(parseFloat(a.amount))));
+  pos.filter(a => a.kind !== 'reimbursement').forEach(a => out.push(Math.abs(parseFloat(a.amount))));
+  return out;
+}
+
 function buildWiseMemo(period, hrs, rate) {
   const h = fmtHrs(hrs).replace(/\.?0+$/, '').replace('.', ' '); // 40 / 40 5 / 40 25
   const r = parseFloat(rate).toFixed(2).replace('.', '');         // 466 / 400 / 430
@@ -4110,7 +4247,7 @@ function renderAdjSubRow(a, isPH, period, feePct, phpRate, grouped) {
   const adjChip  = `<td><span class="adj-chip adj-pos">+$${amt.toFixed(2)}</span></td>`;
 
   if (isPH && grouped) {
-    const toSend = amt / (1 - feePct);
+    const toSend = wiseSend(amt, feePct);
     return `
       <tr class="adj-subrow">
         ${nameCell}
@@ -4126,7 +4263,7 @@ function renderAdjSubRow(a, isPH, period, feePct, phpRate, grouped) {
       </tr>`;
   }
   if (isPH) {
-    const toSend  = amt / (1 - feePct);
+    const toSend  = wiseSend(amt, feePct);
     const wiseFee = toSend - amt;
     const phpAmt  = amt * phpRate;
     const memo    = buildAdjMemo(period, label, amt);
@@ -4166,7 +4303,7 @@ function renderReimbSubtotalRow(reimbs, isPH, period, feePct, phpRate) {
     (peso != null ? `<br/><span style="font-size:10px;color:var(--gray);font-weight:400;">₱${(Math.round(peso * 100) / 100).toLocaleString()} spent ≈ $${amt.toFixed(2)}</span>` : '') + `</td>`;
   const style = 'background:#F1F8E9;border-top:2px solid #C5E1A5;';
   if (isPH) {
-    const toSend  = amt / (1 - feePct);
+    const toSend  = wiseSend(amt, feePct);
     const wiseFee = toSend - amt;
     const memo    = buildAdjMemo(period, 'Reimbursements', amt);
     return `
@@ -4356,7 +4493,7 @@ async function printPeriodTimesheets() {
 
 function exportWiseCSV() {
   const period  = getPayPeriod(periodOffset);
-  const feePct  = parseFloat(document.getElementById('wise-fee-pct')?.value || 1.10) / 100;
+  const feePct  = parseFloat(document.getElementById('wise-fee-pct')?.value || 0.65) / 100;
 
   // Wise bulk payment CSV format (matches your existing template exactly)
   const headers = ['recipientId','name','recipientEmail','recipientDetail','sourceCurrency','targetCurrency','amountCurrency','amount','paymentReference','receiverType'];
@@ -4384,7 +4521,7 @@ function exportWiseCSV() {
       }
     });
 
-    const toSend = (netPay / (1 - feePct)).toFixed(2);
+    const toSend = wiseSend(netPay, feePct).toFixed(2);
     const row = [
       `"${s.wise_recipient_id}"`,
       `"${s.wise_name || s.display_name}"`,
@@ -4981,7 +5118,7 @@ function syncAdjConversion() {
   if (!isReimb) { box.style.display = 'none'; return; }
   const cur     = document.getElementById('adj-currency').value;
   const entered = parseFloat(document.getElementById('adj-amount').value);
-  const phpRate = parseFloat(document.getElementById('php-rate')?.value || 59.69);
+  const phpRate = parseFloat(document.getElementById('php-rate')?.value || 63.75);
   if (isNaN(entered) || entered <= 0) { box.style.display = 'none'; return; }
   const usd = cur === 'PHP' ? entered / phpRate : entered;
   box.style.display = '';
@@ -5012,7 +5149,7 @@ async function saveAdjustment() {
 
   if (type === 'reimbursement') {
     const cur     = document.getElementById('adj-currency').value;
-    const phpRate = parseFloat(document.getElementById('php-rate')?.value || 59.69);
+    const phpRate = parseFloat(document.getElementById('php-rate')?.value || 63.75);
     finalAmt      = cur === 'PHP' ? amount / phpRate : amount;  // store USD, always positive
     origAmount    = amount;
     origCurrency  = cur;
