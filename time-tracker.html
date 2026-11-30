@@ -1827,7 +1827,7 @@ async function expApprovalsLoad() {
   const approvable = expPendingCache.filter(r => parseFloat(r.amount) > 0).length;
   const periodDate = getPayPeriod(periodOffset).start.toISOString().slice(0, 10);
   const batchBtn = approvable > 1
-    ? '<div style="margin-bottom:8px;"><button type="button" onclick="expApproveAll()" style="font-size:12px;padding:5px 14px;border:none;border-radius:6px;background:#1B5E20;color:#fff;cursor:pointer;font-weight:700;" title="Approve every pending expense (that has an amount) into the pay period currently shown">✓ Approve all ' + approvable + ' → ' + periodDate + ' period</button></div>'
+    ? '<div style="margin-bottom:8px;"><button type="button" id="exp-approve-all-btn" onclick="expApproveAll()" style="font-size:12px;padding:5px 14px;border:none;border-radius:6px;background:#1B5E20;color:#fff;cursor:pointer;font-weight:700;" title="Approve every pending expense (that has an amount) into the pay period currently shown">✓ Approve all ' + approvable + ' → ' + periodDate + ' period</button></div>'
     : '';
   document.getElementById('exp-approvals-list').innerHTML = batchBtn + expPendingCache.map(r => {
     const s = staffConfig.find(x => x.user_id === r.user_id);
@@ -1856,6 +1856,11 @@ async function _expApproveCore(r, periodDate, phpRate) {
   const usd = r.currency === 'PHP' ? parseFloat(r.amount) / phpRate : parseFloat(r.amount);
   const nReceipts = (Array.isArray(r.receipt_urls) ? r.receipt_urls.filter(Boolean).length : 0) || (r.receipt_url ? 1 : 0);
   const firstReceipt = r.receipt_url || (Array.isArray(r.receipt_urls) ? r.receipt_urls[0] : null) || null;
+  const { data: claimed, error: claimErr } = await db.from('staff_expenses').update({
+    status: 'approved', reviewed_at: new Date().toISOString(), reviewed_by: currentUser.id
+  }).eq('id', r.id).eq('status', 'pending').select('id');
+  if (claimErr) return { ok: false, error: claimErr.message };
+  if (!claimed || !claimed.length) return { ok: false, skipped: true, error: 'already approved' };
   const { data: adjRow, error: adjErr } = await db.from('pay_period_adjustments').insert({
     user_id: r.user_id, period_start: periodDate, kind: 'reimbursement',
     amount: Math.round(usd * 100) / 100,
@@ -1864,14 +1869,17 @@ async function _expApproveCore(r, periodDate, phpRate) {
     note: 'Expense: ' + r.description + (nReceipts > 1 ? ' (' + nReceipts + ' receipts)' : ''),
     created_by: currentUser.id
   }).select('id').single();
-  if (adjErr) return { ok: false, error: adjErr.message };
-  const { error: updErr } = await db.from('staff_expenses').update({
-    status: 'approved', reviewed_at: new Date().toISOString(),
-    reviewed_by: currentUser.id, adjustment_id: adjRow.id
-  }).eq('id', r.id);
-  if (updErr) return { ok: false, error: 'Adjustment created but expense flag failed: ' + updErr.message };
+  if (adjErr) {
+    // Release the claim so it can be retried.
+    await db.from('staff_expenses').update({ status: 'pending', reviewed_at: null, reviewed_by: null })
+      .eq('id', r.id).eq('status', 'approved').is('adjustment_id', null);
+    return { ok: false, error: adjErr.message };
+  }
+  const { error: updErr } = await db.from('staff_expenses').update({ adjustment_id: adjRow.id }).eq('id', r.id);
+  if (updErr) return { ok: true, warn: 'reimbursement added but link to expense failed: ' + updErr.message };
   return { ok: true };
 }
+let expApproveBusy = false;
 
 async function expApprove(id) {
   const r = expPendingCache.find(x => x.id === id);
@@ -1883,7 +1891,11 @@ async function expApprove(id) {
   const s = staffConfig.find(x => x.user_id === r.user_id);
   if (!confirm('Approve ' + (s?.display_name || 'staff') + "'s expense — " + r.description + ' — ' + amtLabel +
     '?\n\nIt will be added as a reimbursement to the pay period currently shown (' + periodDate + ' start).')) return;
-  const res = await _expApproveCore(r, periodDate, phpRate);
+  if (expApproveBusy) { showToast('Still approving — one moment…'); return; }
+  expApproveBusy = true;
+  let res;
+  try { res = await _expApproveCore(r, periodDate, phpRate); } finally { expApproveBusy = false; }
+  if (res.skipped) { showToast('Already approved — nothing added.'); renderPayPeriod(); return; }
   if (!res.ok) { showToast('Approve failed: ' + res.error); return; }
   showToast('Approved — added to ' + periodDate + ' as a reimbursement.');
   renderPayPeriod();
@@ -1901,12 +1913,23 @@ async function expApproveAll() {
   if (!confirm('Approve all ' + list.length + ' expense(s) into the ' + periodDate + ' period?\n\n' +
     'Total ≈ $' + totalUsd.toFixed(2) + ' in reimbursements (PHP converted at ' + phpRate + ').' +
     (skipped ? '\n\n' + skipped + ' with no amount set will be skipped.' : ''))) return;
-  let ok = 0, fail = 0;
-  for (const r of list) {
-    const res = await _expApproveCore(r, periodDate, phpRate);
-    if (res.ok) ok++; else { fail++; console.warn('[exp] batch approve failed:', res.error); }
-  }
-  showToast('Approved ' + ok + (fail ? ' · ' + fail + ' failed' : '') + (skipped ? ' · ' + skipped + ' skipped (no amount)' : '') + ' → ' + periodDate + '.');
+  if (expApproveBusy) { showToast('Still approving — one moment…'); return; }
+  expApproveBusy = true;
+  const btn = document.getElementById('exp-approve-all-btn');
+  if (btn) { btn.disabled = true; btn.style.opacity = '0.7'; btn.style.cursor = 'wait'; }
+  let ok = 0, fail = 0, already = 0, done = 0;
+  try {
+    for (const r of list) {
+      if (btn) btn.textContent = '⏳ Approving ' + (++done) + ' of ' + list.length + '…';
+      const res = await _expApproveCore(r, periodDate, phpRate);
+      if (res.ok) ok++;
+      else if (res.skipped) already++;
+      else { fail++; console.warn('[exp] batch approve failed:', res.error); }
+      if (res.warn) console.warn('[exp]', res.warn);
+    }
+  } finally { expApproveBusy = false; }
+  showToast('Approved ' + ok + (already ? ' · ' + already + ' were already approved' : '') + (fail ? ' · ' + fail + ' failed' : '') +
+    (skipped ? ' · ' + skipped + ' skipped (no amount)' : '') + ' → ' + periodDate + '.');
   renderPayPeriod();
 }
 
