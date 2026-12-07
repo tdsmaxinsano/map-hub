@@ -22157,9 +22157,40 @@
       });
     }
 
+    // Stale-page guard for Bulk Import. A map tab keeps running the code it
+    // loaded with, so a tab opened before a deploy can run an OLD importer
+    // and undo a good import (this happened with Sync Update: an old tab
+    // re-applied the last-row-wins logic right after a correct run).
+    // Fetch the live page (no cache) and check that every inline <script>
+    // it contains is also present, unchanged, in THIS page — exact, with no
+    // version number to bump. Returns true = outdated (block), false = current
+    // or unknown (a failed check never blocks an import).
+    async function isMapPageOutdated() {
+      try {
+        const resp = await fetch(location.pathname + "?_v=" + Date.now(), { cache: "no-store" });
+        if (!resp.ok) return false;
+        const liveDoc = new DOMParser().parseFromString(await resp.text(), "text/html");
+        const running = new Set(Array.from(document.querySelectorAll("script:not([src])")).map(function(s) { return s.textContent; }));
+        const liveScripts = Array.from(liveDoc.querySelectorAll("script:not([src])")).map(function(s) { return s.textContent; });
+        if (!liveScripts.length) return false;
+        return liveScripts.some(function(text) { return !running.has(text); });
+      } catch (e) {
+        console.warn("[import] page-version check skipped:", e && e.message);
+        return false;
+      }
+    }
+
     async function uploadImportToSupabase() {
       if (appState.importUploadInProgress) return;
       setImportResultDetail(""); // clear any previous run's detail
+
+      if (await isMapPageOutdated()) {
+        setImportStatus("The map has been updated since this page was opened. Refresh the page (Ctrl+F5) before importing — nothing was saved.", "error");
+        if (window.confirm("The map has been updated since this page was opened, so this import was blocked (nothing was saved).\n\nRefresh now? You'll need to pick the file again.")) {
+          location.reload();
+        }
+        return;
+      }
 
       // Full Initial Load is admin-only (can overwrite the whole roster).
       if (appState.importKind === "clinician_master" &&
