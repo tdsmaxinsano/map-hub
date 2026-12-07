@@ -21100,6 +21100,7 @@
 
       let createdCount = 0;
       let updatedCount = 0;
+      let unchangedCount = 0;   // Sync Update: matched clinicians with nothing to change (no write)
       let skippedCount = 0;
       let dobBackfillCount = 0;   // opportunistic DOB-only writes in Additions Only mode
       let queuedAddressChangeCount = 0;      // Sync Update moves queued for territory review
@@ -21131,8 +21132,13 @@
           }
           const newStatus = row.active === false ? "Inactive" : "Active";
           const newActive = row.active !== false;
+          const currentlyActiveSU = existingClinician.active !== false && existingClinician.status !== "Inactive";
+          const activeChangedSU = newActive !== currentlyActiveSU;
 
-          const v2Update = { status: newStatus, active: newActive };
+          // Only write what actually changed (same comparison as the
+          // preview). Status is written ONLY on a real active/inactive flip,
+          // so a portal-side "Paused" isn't wiped back to Active by a run.
+          const v2Update = activeChangedSU ? { status: newStatus, active: newActive } : {};
           const oldDiscSU = existingClinician.discipline || "";
           const newDiscSU = getSyncUpdateDisciplineChange(row, existingClinician);
           if (newDiscSU) v2Update.discipline = newDiscSU;
@@ -21147,6 +21153,18 @@
           const newZipSU = String(row.zip || "").trim();
           const oldZipSU = String(existingClinician.zip || "").trim();
           if (newZipSU && newZipSU !== oldZipSU) v2Update.zip = newZipSU;
+          const newPhoneSU = String(row.phone || "").trim();
+          const oldPhoneSU = String(existingClinician.phone || "").trim();
+          const phoneChangedSU = Boolean(newPhoneSU && newPhoneSU !== oldPhoneSU);
+
+          // Nothing differs → no DB write at all. Re-saving every matched
+          // clinician took minutes (2 sequential requests each) and fired a
+          // realtime "Map updated" refresh per clinician.
+          if (!activeChangedSU && !phoneChangedSU && !Object.keys(v2Update).length) {
+            unchangedCount += 1;
+            if (importKey) processedCliniciansByKey.set(importKey, existingClinician);
+            continue;
+          }
 
           // A changed address = a possible MOVE. TB never says WHEN they
           // moved, so the territory side can't be automated — queue the
@@ -21164,39 +21182,42 @@
             });
           }
 
-          const v2Res = await supabaseClient
-            .from("clinician_v2")
-            .update(v2Update)
-            .eq("id", existingClinician.id);
-          if (v2Res.error) throw v2Res.error;
+          if (Object.keys(v2Update).length) {
+            const v2Res = await supabaseClient
+              .from("clinician_v2")
+              .update(v2Update)
+              .eq("id", existingClinician.id);
+            if (v2Res.error) throw v2Res.error;
+          }
 
-          const profileUpsert = { clinician_id: existingClinician.id, status: newStatus };
-          const newPhoneSU = String(row.phone || "").trim();
-          const oldPhoneSU = String(existingClinician.phone || "").trim();
-          if (newPhoneSU && newPhoneSU !== oldPhoneSU) profileUpsert.phone = newPhoneSU;
+          const profileUpsert = { clinician_id: existingClinician.id };
+          if (activeChangedSU) profileUpsert.status = newStatus;
+          if (phoneChangedSU) profileUpsert.phone = newPhoneSU;
 
-          const profRes = await supabaseClient
-            .from("clinician_profiles")
-            .upsert(profileUpsert, { onConflict: "clinician_id" });
-          if (profRes.error) throw profRes.error;
+          if (activeChangedSU || phoneChangedSU) {
+            const profRes = await supabaseClient
+              .from("clinician_profiles")
+              .upsert(profileUpsert, { onConflict: "clinician_id" });
+            if (profRes.error) throw profRes.error;
+          }
 
-          // Result detail: record only REAL diffs (status is written for
-          // every matched clinician, so "updated" alone says nothing).
+          // Result detail: the real diffs for this clinician.
           {
             const items = [];
-            const currentlyActive = existingClinician.active !== false && existingClinician.status !== "Inactive";
-            if (newActive !== currentlyActive) items.push(newActive ? "✅ Activated" : "⛔ Deactivated");
+            if (activeChangedSU) items.push(newActive ? "✅ Activated" : "⛔ Deactivated");
             if (newDiscSU) items.push("🩺 " + (oldDiscSU || "—") + " → " + newDiscSU);
             if (addrChangedSU) items.push("🏠 " + (oldAddrSU || "—") + " → " + newAddrSU);
             if (newZipSU && newZipSU !== oldZipSU && !addrChangedSU) items.push("📮 Zip: " + (oldZipSU || "—") + " → " + newZipSU);
-            if (newPhoneSU && newPhoneSU !== oldPhoneSU) items.push("📞 " + (oldPhoneSU || "—") + " → " + newPhoneSU);
+            if (phoneChangedSU) items.push("📞 " + (oldPhoneSU || "—") + " → " + newPhoneSU);
             if (items.length) syncChangeLog.push({ name: existingClinician.name || row.name || "(unnamed)", items: items });
           }
 
           var inMem = appState.clinicians.find(function(x) { return x.id === existingClinician.id; });
           if (inMem) {
-            inMem.status = newStatus;
-            inMem.active = newActive;
+            if (activeChangedSU) {
+              inMem.status = newStatus;
+              inMem.active = newActive;
+            }
             if (v2Update.discipline) inMem.discipline = v2Update.discipline;
             if (v2Update.address) inMem.address = v2Update.address;
             if (v2Update.zip)     inMem.zip     = v2Update.zip;
@@ -21393,7 +21414,8 @@
 
       setImportStatus(
         "Clinician master import complete (" + getClinicianImportModeLabel(appState.clinicianImportMode) + "). "
-          + createdCount + " created, " + updatedCount + " updated, " + skippedCount + " skipped"
+          + createdCount + " created, " + updatedCount + " updated, "
+          + (unchangedCount ? unchangedCount + " unchanged, " : "") + skippedCount + " skipped"
           + (dobBackfillCount ? " · 🎂 backfilled DOB on " + dobBackfillCount + " existing clinicians" : "")
           + (queuedAddressChangeCount ? " · 🏠 " + queuedAddressChangeCount + " address change" + (queuedAddressChangeCount === 1 ? "" : "s") + " queued for territory review" : "")
           + ".",
