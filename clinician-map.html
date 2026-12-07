@@ -20170,6 +20170,73 @@
       return normalizedName ? "name:" + normalizedName : "";
     }
 
+    // Sync Update — one TB row per portal clinician.
+    // TherapyBoss never deletes clinician records: an old record just moves
+    // to an inactive status, so the same person often appears TWICE in the
+    // export (old inactive + current active). Both rows match the same
+    // portal clinician; applied in sequence, the LAST row in the file won,
+    // so status / phone / address flip-flopped between runs depending on
+    // TB's export order. Pick ONE row per clinician, deterministically:
+    //   1) the ACTIVE TB record
+    //   2) the row whose employee # matches the portal clinician
+    //   3) the most complete row (phone / address / zip)
+    //   4) the last row in the file (the old tiebreak)
+    // Returns { rows, inactiveExtras, multiActive } — rows keep file order;
+    // multiActive lists the genuinely ambiguous people (2+ ACTIVE records).
+    function collapseSyncUpdateDuplicateRows(rows) {
+      const groups = new Map();
+      (rows || []).forEach(function(row, index) {
+        if (!row || !row.matched_clinician_id) return;
+        const key = String(row.matched_clinician_id);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push({ row: row, index: index });
+      });
+
+      const dropIndexes = new Set();
+      let inactiveExtras = 0;
+      const multiActive = [];
+
+      groups.forEach(function(entries, clinicianId) {
+        if (entries.length < 2) return;
+        const clinician = appState.clinicians.find(function(c) { return String(c.id) === clinicianId; }) || null;
+        const portalEmpNo = normalizeImportedEmployeeNumber(clinician && clinician.employee_number);
+        const score = function(e) {
+          const r = e.row;
+          let s = 0;
+          if (r.active !== false) s += 1000;
+          if (portalEmpNo && normalizeImportedEmployeeNumber(r.employee_number) === portalEmpNo) s += 100;
+          if (String(r.phone || "").trim()) s += 10;
+          if (String(r.full_address || "").trim()) s += 10;
+          if (String(r.zip || "").trim()) s += 10;
+          return s;
+        };
+        let winner = entries[0];
+        entries.forEach(function(e) {
+          if (score(e) >= score(winner)) winner = e;   // >= → later row wins ties
+        });
+        entries.forEach(function(e) { if (e !== winner) dropIndexes.add(e.index); });
+
+        const activeCount = entries.filter(function(e) { return e.row.active !== false; }).length;
+        if (activeCount >= 2) {
+          const w = winner.row;
+          const used = [String(w.phone || "").trim(), String(w.full_address || "").trim()].filter(Boolean).join(" · ");
+          multiActive.push({
+            name: (clinician && clinician.name) || w.name || "(unnamed)",
+            count: activeCount,
+            used: used
+          });
+        } else {
+          inactiveExtras += 1;
+        }
+      });
+
+      return {
+        rows: (rows || []).filter(function(row, index) { return !dropIndexes.has(index); }),
+        inactiveExtras: inactiveExtras,
+        multiActive: multiActive
+      };
+    }
+
     function getClinicianZipCoverageImportRowKey(row) {
       const clinicianId = String((row && row.matched_clinician_id) || "").trim();
       const normalizedName = normalizeImportedClinicianName(row && row.name);
@@ -20987,7 +21054,11 @@
     }
 
     async function uploadClinicianMasterImportToSupabase() {
-      const normalizedRows = normalizeImportRowsForUpload();
+      let normalizedRows = normalizeImportRowsForUpload();
+      // Sync Update: one TB row per clinician (same pick as the preview/email).
+      if (appState.clinicianImportMode === "status_update") {
+        normalizedRows = collapseSyncUpdateDuplicateRows(normalizedRows).rows;
+      }
       if (appState.importGeocodeEnabled) {
         await resolveClinicianImportGeocodes(normalizedRows);
       }
@@ -21686,10 +21757,23 @@
     }
 
     async function showStatusUpdatePreview() {
-      const rows = normalizeImportRowsForUpload();
+      // One TB row per clinician — see collapseSyncUpdateDuplicateRows.
+      const dupInfo = collapseSyncUpdateDuplicateRows(normalizeImportRowsForUpload());
+      const rows = dupInfo.rows;
       if (appState.importGeocodeEnabled) {
         await resolveClinicianImportGeocodes(rows);
       }
+      const dupNeedsLookHtml = dupInfo.multiActive.length
+        ? "<div style='font-size:12px;font-weight:700;color:#9a3412;margin:14px 0 6px'>⚠ Needs a look — more than one ACTIVE TB record (" + dupInfo.multiActive.length + ")</div>" +
+          "<div style='font-size:12.5px;color:#1e2d4a;line-height:1.55;background:#fff7ed;border-radius:8px;padding:8px 10px'>" +
+          dupInfo.multiActive.map(function(d) {
+            return escapeHtml(d.name) + " — " + d.count + " active TB records; used " + escapeHtml(d.used || "the most complete one");
+          }).join("<br>") + "</div>"
+        : "";
+      const dupQuietHtml = dupInfo.inactiveExtras
+        ? "<div style='font-size:11.5px;color:#64748b;margin-top:10px'>" + dupInfo.inactiveExtras + " clinician" + (dupInfo.inactiveExtras === 1 ? " has" : "s have") +
+          " extra inactive TB records — ignored (the active record is used).</div>"
+        : "";
 
       const changes  = [];
       const notFound = [];
@@ -21743,7 +21827,7 @@
         changes.length
           ? "<div style='font-size:12px;font-weight:700;color:#1e2d4a;margin-bottom:8px'>Changes (" + changes.length + ")</div>" + changes.map(renderChange).join("")
           : "<div style='font-size:12.5px;color:#9aaccc;text-align:center;padding:20px 0'>No changes detected.</div>";
-      document.getElementById("status-preview-deactivate").innerHTML = "";
+      document.getElementById("status-preview-deactivate").innerHTML = dupNeedsLookHtml + dupQuietHtml;
       document.getElementById("status-preview-notfound").innerHTML =
         notFound.length
           ? "<div style='font-size:12px;font-weight:700;color:#9a7700;margin-bottom:6px'>⚠️ Not Found in Portal (skipped) (" + notFound.length + ")</div>" +
@@ -21753,12 +21837,13 @@
 
       document.getElementById("status-preview-summary").textContent =
         changes.length + " clinician" + (changes.length === 1 ? "" : "s") + " will change · " + notFound.length + " not found"
-        + (addrChangeCount ? " · 🏠 " + addrChangeCount + " address change" + (addrChangeCount === 1 ? "" : "s") + " will be queued for territory review" : "");
+        + (addrChangeCount ? " · 🏠 " + addrChangeCount + " address change" + (addrChangeCount === 1 ? "" : "s") + " will be queued for territory review" : "")
+        + (dupInfo.multiActive.length ? " · ⚠ " + dupInfo.multiActive.length + " need a look" : "");
 
       document.getElementById("status-preview-modal").style.display = "flex";
 
       function buildSyncReport() {
-        if (!changes.length && !notFound.length) return null;
+        if (!changes.length && !notFound.length && !dupInfo.multiActive.length) return null;
         const parts = [];
         if (changes.length) {
           parts.push(
@@ -21771,6 +21856,8 @@
             }).join("")
           );
         }
+        if (dupNeedsLookHtml) parts.push(dupNeedsLookHtml);
+        if (dupQuietHtml) parts.push(dupQuietHtml);
         if (notFound.length) {
           parts.push(
             "<h3 style='font-size:13px;margin:14px 0 6px;color:#9a7700'>Not Found (skipped)</h3>" +
@@ -21780,7 +21867,8 @@
         return {
           reportType: "sync_update",
           summary: changes.length + " clinicians updated · " + notFound.length + " not found"
-            + (addrChangeCount ? " · 🏠 " + addrChangeCount + " address change" + (addrChangeCount === 1 ? "" : "s") + " queued for territory review" : ""),
+            + (addrChangeCount ? " · 🏠 " + addrChangeCount + " address change" + (addrChangeCount === 1 ? "" : "s") + " queued for territory review" : "")
+            + (dupInfo.multiActive.length ? " · ⚠ " + dupInfo.multiActive.length + " need a look (2+ active TB records)" : ""),
           sectionsHtml: parts.join("")
         };
       }
