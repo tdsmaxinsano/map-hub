@@ -20178,11 +20178,18 @@
     // so status / phone / address flip-flopped between runs depending on
     // TB's export order. Pick ONE row per clinician, deterministically:
     //   1) the ACTIVE TB record
-    //   2) the row whose employee # matches the portal clinician
-    //   3) the most complete row (phone / address / zip)
-    //   4) the last row in the file (the old tiebreak)
-    // Returns { rows, inactiveExtras, multiActive } — rows keep file order;
-    // multiActive lists the genuinely ambiguous people (2+ ACTIVE records).
+    //   2) the row whose DISCIPLINE matches the portal clinician — dual-
+    //      licensed people (e.g. OT + PTA) legitimately have 2 active TB
+    //      records, one per discipline; the portal row's discipline decides
+    //   3) the row whose employee # matches the portal clinician
+    //   4) the most complete row (phone / address / zip)
+    //   5) the last row in the file (the old tiebreak)
+    // Returns { rows, inactiveExtras, multiActive, dualResolved } — rows keep
+    // file order; multiActive = genuinely ambiguous people (2+ ACTIVE records
+    // that discipline couldn't settle); dualResolved = 2+ active records
+    // settled by discipline (informational). When a person has 2+ active
+    // records the winner gets _syncKeepDiscipline so Sync Update never
+    // rewrites their portal discipline from an arbitrary pick.
     function collapseSyncUpdateDuplicateRows(rows) {
       const groups = new Map();
       (rows || []).forEach(function(row, index) {
@@ -20195,15 +20202,21 @@
       const dropIndexes = new Set();
       let inactiveExtras = 0;
       const multiActive = [];
+      const dualResolved = [];
 
       groups.forEach(function(entries, clinicianId) {
         if (entries.length < 2) return;
         const clinician = appState.clinicians.find(function(c) { return String(c.id) === clinicianId; }) || null;
         const portalEmpNo = normalizeImportedEmployeeNumber(clinician && clinician.employee_number);
+        const portalDisc = getNormalizedDiscipline(clinician && clinician.discipline);
+        const discMatches = function(r) {
+          return Boolean(portalDisc) && getNormalizedDiscipline(r.discipline) === portalDisc;
+        };
         const score = function(e) {
           const r = e.row;
           let s = 0;
           if (r.active !== false) s += 1000;
+          if (discMatches(r)) s += 500;
           if (portalEmpNo && normalizeImportedEmployeeNumber(r.employee_number) === portalEmpNo) s += 100;
           if (String(r.phone || "").trim()) s += 10;
           if (String(r.full_address || "").trim()) s += 10;
@@ -20216,15 +20229,24 @@
         });
         entries.forEach(function(e) { if (e !== winner) dropIndexes.add(e.index); });
 
-        const activeCount = entries.filter(function(e) { return e.row.active !== false; }).length;
+        const activeEntries = entries.filter(function(e) { return e.row.active !== false; });
+        const activeCount = activeEntries.length;
         if (activeCount >= 2) {
           const w = winner.row;
-          const used = [String(w.phone || "").trim(), String(w.full_address || "").trim()].filter(Boolean).join(" · ");
-          multiActive.push({
-            name: (clinician && clinician.name) || w.name || "(unnamed)",
-            count: activeCount,
-            used: used
-          });
+          w._syncKeepDiscipline = true;
+          const personName = (clinician && clinician.name) || w.name || "(unnamed)";
+          const activeDiscs = activeEntries.map(function(e) { return getNormalizedDiscipline(e.row.discipline) || "?"; });
+          const matchingActive = activeEntries.filter(function(e) { return discMatches(e.row); }).length;
+          if (matchingActive === 1) {
+            dualResolved.push({ name: personName, disciplines: activeDiscs, used: portalDisc });
+          } else {
+            const used = [getNormalizedDiscipline(w.discipline), String(w.phone || "").trim(), String(w.full_address || "").trim()].filter(Boolean).join(" · ");
+            multiActive.push({
+              name: personName,
+              count: activeCount,
+              used: used
+            });
+          }
         } else {
           inactiveExtras += 1;
         }
@@ -20233,8 +20255,21 @@
       return {
         rows: (rows || []).filter(function(row, index) { return !dropIndexes.has(index); }),
         inactiveExtras: inactiveExtras,
-        multiActive: multiActive
+        multiActive: multiActive,
+        dualResolved: dualResolved
       };
+    }
+
+    // Sync Update — discipline follows the ACTIVE TB record (TB is master;
+    // e.g. an old inactive OTA record + a current active OT record → OT).
+    // Never touched for inactive rows, or for dual-discipline people with
+    // 2+ active records (_syncKeepDiscipline). Returns the new normalized
+    // discipline, or null when nothing should change.
+    function getSyncUpdateDisciplineChange(row, existing) {
+      if (!row || !existing || row.active === false || row._syncKeepDiscipline) return null;
+      const newDisc = getNormalizedDiscipline(row.discipline);
+      const oldDisc = getNormalizedDiscipline(existing.discipline);
+      return newDisc && newDisc !== oldDisc ? newDisc : null;
     }
 
     function getClinicianZipCoverageImportRowKey(row) {
@@ -21098,6 +21133,9 @@
           const newActive = row.active !== false;
 
           const v2Update = { status: newStatus, active: newActive };
+          const oldDiscSU = existingClinician.discipline || "";
+          const newDiscSU = getSyncUpdateDisciplineChange(row, existingClinician);
+          if (newDiscSU) v2Update.discipline = newDiscSU;
           const newAddrSU = String(row.full_address || "").trim();
           const oldAddrSU = String(existingClinician.address || "").trim();
           const addrChangedSU = Boolean(newAddrSU && normalizeGeocodeAddressKey(newAddrSU) !== normalizeGeocodeAddressKey(oldAddrSU));
@@ -21148,6 +21186,7 @@
             const items = [];
             const currentlyActive = existingClinician.active !== false && existingClinician.status !== "Inactive";
             if (newActive !== currentlyActive) items.push(newActive ? "✅ Activated" : "⛔ Deactivated");
+            if (newDiscSU) items.push("🩺 " + (oldDiscSU || "—") + " → " + newDiscSU);
             if (addrChangedSU) items.push("🏠 " + (oldAddrSU || "—") + " → " + newAddrSU);
             if (newZipSU && newZipSU !== oldZipSU && !addrChangedSU) items.push("📮 Zip: " + (oldZipSU || "—") + " → " + newZipSU);
             if (newPhoneSU && newPhoneSU !== oldPhoneSU) items.push("📞 " + (oldPhoneSU || "—") + " → " + newPhoneSU);
@@ -21158,6 +21197,7 @@
           if (inMem) {
             inMem.status = newStatus;
             inMem.active = newActive;
+            if (v2Update.discipline) inMem.discipline = v2Update.discipline;
             if (v2Update.address) inMem.address = v2Update.address;
             if (v2Update.zip)     inMem.zip     = v2Update.zip;
             if (typeof v2Update.lat === "number") inMem.lat = v2Update.lat;
@@ -21813,10 +21853,16 @@
             return escapeHtml(d.name) + " — " + d.count + " active TB records; used " + escapeHtml(d.used || "the most complete one");
           }).join("<br>") + "</div>"
         : "";
-      const dupQuietHtml = dupInfo.inactiveExtras
+      const dupQuietHtml = (dupInfo.inactiveExtras
         ? "<div style='font-size:11.5px;color:#64748b;margin-top:10px'>" + dupInfo.inactiveExtras + " clinician" + (dupInfo.inactiveExtras === 1 ? " has" : "s have") +
           " extra inactive TB records — ignored (the active record is used).</div>"
-        : "";
+        : "")
+        + (dupInfo.dualResolved.length
+          ? "<div style='font-size:11.5px;color:#64748b;margin-top:6px'>Dual-discipline (active in TB as more than one): " +
+            dupInfo.dualResolved.map(function(d) {
+              return escapeHtml(d.name) + " (" + escapeHtml(d.disciplines.join(" + ")) + " — used the " + escapeHtml(d.used) + " record, matching the portal)";
+            }).join("; ") + "</div>"
+          : "");
 
       const changes  = [];
       const notFound = [];
@@ -21834,6 +21880,11 @@
         const currentlyActive = existing.active !== false && existing.status !== "Inactive";
         if (newActive !== currentlyActive) {
           items.push(newActive ? "✅ Activate" : "⛔ Deactivate");
+        }
+
+        const newDisc = getSyncUpdateDisciplineChange(row, existing);
+        if (newDisc) {
+          items.push("🩺 Discipline: " + (existing.discipline || "—") + " → " + newDisc);
         }
 
         const oldPhone = String(existing.phone || "").trim();
