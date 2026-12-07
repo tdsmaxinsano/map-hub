@@ -20129,9 +20129,25 @@
       return lookup;
     }
 
+    // Every portal clinician per name variant (byName keeps only the first).
+    // Lets the clinician import tell apart two portal records that share a
+    // name — e.g. one person with an OT and an OTA record.
+    function buildClinicianImportNameListLookup() {
+      const lookup = new Map();
+      appState.clinicians.forEach(function(clinician) {
+        getImportedClinicianNameVariants(clinician.name).forEach(function(variant) {
+          if (!lookup.has(variant)) lookup.set(variant, []);
+          const list = lookup.get(variant);
+          if (list.indexOf(clinician) === -1) list.push(clinician);
+        });
+      });
+      return lookup;
+    }
+
     function buildClinicianImportLookups() {
       return {
         byName: buildClinicianImportNameLookup(),
+        byNameAll: buildClinicianImportNameListLookup(),
         byEmployeeNumber: buildClinicianImportEmployeeLookup()
       };
     }
@@ -20147,11 +20163,29 @@
       return null;
     }
 
-    function findClinicianMasterMatch(employeeNumber, name, clinicianLookups) {
+    function findClinicianMasterMatch(employeeNumber, name, clinicianLookups, discipline) {
       if (clinicianLookups && clinicianLookups.byEmployeeNumber) {
         const normalizedEmployeeNumber = normalizeImportedEmployeeNumber(employeeNumber);
         if (normalizedEmployeeNumber && clinicianLookups.byEmployeeNumber.has(normalizedEmployeeNumber)) {
           return clinicianLookups.byEmployeeNumber.get(normalizedEmployeeNumber);
+        }
+      }
+
+      // Same name on 2+ portal records (e.g. an OT and an OTA record for one
+      // person): pick the one whose discipline matches this TB row. Without
+      // this every TB record matched the FIRST portal record, and Sync
+      // Update rewrote it to mirror the other one (duplicate records).
+      const tbDisc = getNormalizedDiscipline(discipline);
+      if (tbDisc && name && clinicianLookups && clinicianLookups.byNameAll) {
+        const variants = getImportedClinicianNameVariants(name);
+        for (const variant of variants) {
+          const candidates = clinicianLookups.byNameAll.get(variant);
+          if (!candidates || !candidates.length) continue;
+          if (candidates.length > 1) {
+            const sameDisc = candidates.find(function(c) { return getNormalizedDiscipline(c.discipline) === tbDisc; });
+            if (sameDisc) return sameDisc;
+          }
+          break;
         }
       }
 
@@ -20386,7 +20420,7 @@
 
       if (appState.importKind === "clinician_master") {
         const employeeNumber = normalizeImportTextValue(getMappedImportValue(rawRow, "employee_number"));
-        const matchedClinician = findClinicianMasterMatch(employeeNumber, getMappedImportValue(rawRow, "name"), clinicianLookups);
+        const matchedClinician = findClinicianMasterMatch(employeeNumber, getMappedImportValue(rawRow, "name"), clinicianLookups, getMappedImportValue(rawRow, "discipline"));
         const street = normalizeImportTextValue(getMappedImportValue(rawRow, "street"));
         const city = normalizeImportTextValue(getMappedImportValue(rawRow, "city"));
         const state = normalizeImportTextValue(getMappedImportValue(rawRow, "state"));
