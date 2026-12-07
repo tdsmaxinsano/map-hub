@@ -20272,6 +20272,16 @@
       return newDisc && newDisc !== oldDisc ? newDisc : null;
     }
 
+    // Sync Update — contact info (address / zip / phone) only follows an
+    // ACTIVE TB record. The chosen row is inactive only when EVERY TB record
+    // for the person is inactive (collapseSyncUpdateDuplicateRows ranks an
+    // active record first) — then there's no current record to trust, and
+    // picking between old inactive records just churns cosmetic changes.
+    // Status (Deactivate) still syncs.
+    function syncUpdateAllowsContactChange(row) {
+      return Boolean(row) && row.active !== false;
+    }
+
     function getClinicianZipCoverageImportRowKey(row) {
       const clinicianId = String((row && row.matched_clinician_id) || "").trim();
       const normalizedName = normalizeImportedClinicianName(row && row.name);
@@ -21142,7 +21152,8 @@
           const oldDiscSU = existingClinician.discipline || "";
           const newDiscSU = getSyncUpdateDisciplineChange(row, existingClinician);
           if (newDiscSU) v2Update.discipline = newDiscSU;
-          const newAddrSU = String(row.full_address || "").trim();
+          const contactOkSU = syncUpdateAllowsContactChange(row);
+          const newAddrSU = contactOkSU ? String(row.full_address || "").trim() : "";
           const oldAddrSU = String(existingClinician.address || "").trim();
           const addrChangedSU = Boolean(newAddrSU && normalizeGeocodeAddressKey(newAddrSU) !== normalizeGeocodeAddressKey(oldAddrSU));
           if (addrChangedSU) {
@@ -21150,10 +21161,10 @@
             if (typeof row.lat === "number") v2Update.lat = row.lat;
             if (typeof row.lng === "number") v2Update.lng = row.lng;
           }
-          const newZipSU = String(row.zip || "").trim();
+          const newZipSU = contactOkSU ? String(row.zip || "").trim() : "";
           const oldZipSU = String(existingClinician.zip || "").trim();
           if (newZipSU && newZipSU !== oldZipSU) v2Update.zip = newZipSU;
-          const newPhoneSU = String(row.phone || "").trim();
+          const newPhoneSU = contactOkSU ? String(row.phone || "").trim() : "";
           const oldPhoneSU = String(existingClinician.phone || "").trim();
           const phoneChangedSU = Boolean(newPhoneSU && newPhoneSU !== oldPhoneSU);
 
@@ -21909,14 +21920,15 @@
           items.push("🩺 Discipline: " + (existing.discipline || "—") + " → " + newDisc);
         }
 
+        const contactOk = syncUpdateAllowsContactChange(row);
         const oldPhone = String(existing.phone || "").trim();
-        const newPhone = String(row.phone || "").trim();
+        const newPhone = contactOk ? String(row.phone || "").trim() : "";
         if (newPhone && newPhone !== oldPhone) {
           items.push("📞 Phone: " + (oldPhone || "—") + " → " + newPhone);
         }
 
         const oldAddr = String(existing.address || "").trim();
-        const newAddr = String(row.full_address || "").trim();
+        const newAddr = contactOk ? String(row.full_address || "").trim() : "";
         const addrChanged = newAddr && normalizeGeocodeAddressKey(newAddr) !== normalizeGeocodeAddressKey(oldAddr);
         if (addrChanged) {
           items.push("🏠 Address: " + (oldAddr || "—") + " → " + newAddr);
@@ -21924,7 +21936,7 @@
         }
 
         const oldZip = String(existing.zip || "").trim();
-        const newZip = String(row.zip || "").trim();
+        const newZip = contactOk ? String(row.zip || "").trim() : "";
         if (newZip && newZip !== oldZip && !addrChanged) {
           items.push("📮 Zip: " + (oldZip || "—") + " → " + newZip);
         }
