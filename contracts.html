@@ -6,6 +6,7 @@
 <title>Contracts — DependableCare</title>
 <script src="https://unpkg.com/@supabase/supabase-js@2"></script>
 <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
 <style>
   :root {
     --blue: #0b1f44; --blue-mid: #163172; --gold: #c79a26; --accent: #2463eb;
@@ -76,6 +77,11 @@
   .mini-btn { background: #fff; border: 1px solid var(--border); border-radius: 7px; padding: 4px 9px; font-size: 12px; cursor: pointer; }
   .mini-btn:hover { background: #f8fafc; }
 
+  .pp-checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 6px 14px; font-size: 13px; }
+  .pp-checks label { display: flex; gap: 8px; align-items: flex-start; cursor: pointer; }
+  .field textarea { width: 100%; border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; font-size: 14px; font-family: inherit; min-height: 60px; }
+  .pp-note { font-size: 12px; color: #92400e; background: #fffbeb; border: 1px solid #fde68a; border-radius: 9px; padding: 8px 11px; margin: 0 0 14px; }
+  .pp-section { font-size: 12px; font-weight: 800; color: var(--blue-mid); margin: 16px 0 8px; text-transform: uppercase; letter-spacing: 0.04em; }
   .toast { position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%); background: var(--blue); color: #fff; padding: 10px 18px; border-radius: 10px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity 0.25s; z-index: 200; max-width: 85vw; }
   .toast.show { opacity: 1; }
   .toast.err { background: #b91c1c; } .toast.ok { background: #047857; }
@@ -215,6 +221,66 @@
     </table>
   </div>
 
+  <div class="card" id="pp-card">
+    <h2>🩺 Private-pay continuation (Medicare ABN)</h2>
+    <p class="sub">For a Medicare patient whose PT goals are met who wants to keep getting visits and pay privately. Fills the
+      <b>PT Non-Skilled Determination</b>, the official <b>CMS ABN (CMS-R-131)</b>, the <b>Private Pay Rate and Payment Agreement</b>
+      and the <b>physician notification</b> as one packet. Nothing is saved until you upload the signed scan below.</p>
+    <p class="pp-note">⚠ The patient must check <b>Option 2</b> on the ABN herself and sign it <b>before</b> the first private-pay visit.
+      The portal never pre-checks an option (that would make the ABN invalid). If the PT finds a real skilled need, bill Medicare instead.</p>
+
+    <div class="pp-section">Patient</div>
+    <div class="grid">
+      <div class="field"><label for="pp-patient">Patient name (as on Medicare card)</label><input id="pp-patient" type="text"></div>
+      <div class="field"><label for="pp-chart">Chart / TB ID (optional — never the MBI or SSN)</label><input id="pp-chart" type="text"></div>
+      <div class="field"><label for="pp-rep">Representative name (if applicable)</label><input id="pp-rep" type="text"></div>
+      <div class="field"><label for="pp-rep-rel">Representative relationship</label><input id="pp-rep-rel" type="text"></div>
+    </div>
+
+    <div class="pp-section">Physician order &amp; PT re-assessment</div>
+    <div class="grid">
+      <div class="field"><label for="pp-doc">Physician name</label><input id="pp-doc" type="text" placeholder="e.g. Jane Smith, MD"></div>
+      <div class="field"><label for="pp-doc-fax">Physician fax / phone</label><input id="pp-doc-fax" type="text"></div>
+      <div class="field"><label for="pp-order-date">Order date</label><input id="pp-order-date" type="date"></div>
+      <div class="field"><label for="pp-pt">Treating PT (name, credentials)</label><input id="pp-pt" type="text" placeholder="e.g. April Cabrera, PT"></div>
+      <div class="field"><label for="pp-assess-date">Re-assessment date</label><input id="pp-assess-date" type="date"></div>
+    </div>
+    <div class="pp-section">PT findings (why it's not skilled)</div>
+    <div class="pp-checks" id="pp-findings"></div>
+    <div class="field" style="margin-top:10px;"><label for="pp-comments">PT comments</label><textarea id="pp-comments" placeholder="Short clinical summary — goals met, current function, why a therapist's skill isn't needed"></textarea></div>
+
+    <div class="pp-section">Private-pay visits &amp; rates</div>
+    <div class="grid">
+      <div class="field"><label for="pp-freq">Visits per week</label><input id="pp-freq" type="number" min="0" step="1"></div>
+      <div class="field"><label for="pp-weeks">For how many weeks</label><input id="pp-weeks" type="number" min="0" step="1"></div>
+      <div class="field"><label for="pp-deposit">Upfront deposit ($)</label><input id="pp-deposit" type="number" min="0" step="0.01" value="500"></div>
+      <div class="field"><label for="pp-rate-pt">PT visit — eval / re-eval / follow-up / discharge ($)</label><input id="pp-rate-pt" type="number" min="0" step="0.01" value="150"></div>
+      <div class="field"><label for="pp-rate-pta">PTA / COTA visit ($)</label><input id="pp-rate-pta" type="number" min="0" step="0.01" value="100"></div>
+      <div class="field"><label for="pp-billing-via">Weekly invoices sent via</label><input id="pp-billing-via" type="text" value="QuickBooks"></div>
+    </div>
+
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px;">
+      <button type="button" class="btn-primary" id="pp-print-btn">🖨 Print packet</button>
+      <button type="button" class="btn-secondary" id="pp-dl-btn">⬇ Download PDF</button>
+      <span style="font-size:12px;color:var(--muted);">Print only:</span>
+      <button type="button" class="mini-btn" data-pp-only="note">PT note</button>
+      <button type="button" class="mini-btn" data-pp-only="abn">ABN</button>
+      <button type="button" class="mini-btn" data-pp-only="agreement">Agreement</button>
+      <button type="button" class="mini-btn" data-pp-only="letter">Physician letter</button>
+    </div>
+
+    <div class="pp-section" style="margin-top:22px;">📁 Signed packets (keep 5 years after care ends)</div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+      <button type="button" class="btn-secondary" id="pp-upload-btn">⬆ Upload signed packet (uses the patient, physician, PT + re-assessment date above)</button>
+      <input type="file" id="pp-file" accept=".pdf,image/*" style="display:none;">
+      <input type="search" id="pp-search" placeholder="Search patient…" style="border:1px solid var(--border);border-radius:9px;padding:8px 11px;font-size:13px;">
+    </div>
+    <table class="archive">
+      <thead><tr><th>Patient</th><th>Physician</th><th>PT</th><th>Signed</th><th>Keep until</th><th></th></tr></thead>
+      <tbody id="pp-tbody"><tr><td colspan="6" style="color:var(--muted);padding:14px 8px;">Loading…</td></tr></tbody>
+    </table>
+  </div>
+
 </div>
 
 <div class="toast" id="toast"></div>
@@ -301,7 +367,9 @@ async function launchApp(user) {
   document.getElementById("c-effective").value = new Date().toISOString().slice(0, 10);
   renderTierButtons();
   renderTierEditor();
-  await Promise.all([loadAgencies(), loadRates(), checkTemplate(), loadContracts()]);
+  ppRenderFindings();
+  document.getElementById("pp-assess-date").value = new Date().toISOString().slice(0, 10);
+  await Promise.all([loadAgencies(), loadRates(), checkTemplate(), loadContracts(), loadPpPackets()]);
 }
 
 // ══════════════════════════════════════════════════════════════════
@@ -674,6 +742,381 @@ async function deleteSigned(id) {
 }
 
 // ══════════════════════════════════════════════════════════════════
+// 🩺 PRIVATE-PAY CONTINUATION PACKET (Medicare ABN) — migration 106
+// PT Non-Skilled Determination → CMS ABN (CMS-R-131, official form,
+// blank template committed at forms/abn-cms-r-131-2029.pdf) → Private
+// Pay Rate and Payment Agreement → physician letter. Built with
+// pdf-lib in the browser; nothing is stored until a signed scan is
+// uploaded (admin-only table + private bucket). The ABN's Option
+// boxes and signature/date are NEVER filled — pre-selecting an option
+// invalidates the notice (CMS ABN form instructions).
+// ══════════════════════════════════════════════════════════════════
+const DCS_ORG = {
+  name: "Dependable Care Staffing, LLC",
+  short: "Dependable Care Staffing",
+  addr: "9933 Lawler Ave, Suite 206B, Skokie, IL 60077",
+  phone: "(847) 737-5469",
+  tty: "711 (IL Relay)"
+};
+const ABN_TEMPLATE_URL = "forms/abn-cms-r-131-2029.pdf";
+const ABN_FIELDS = {
+  item: "Item test service or careRow1",
+  reason: "Reason Medicare may not payRow1",
+  cost: "Estimated costRow1",
+  info: "Additional Information"
+};
+const PP_FINDINGS = [
+  "Plan-of-care goals were met, as documented at discharge",
+  "Home exercise program is established, safe and effective",
+  "Patient / caregiver can carry out the program without a therapist",
+  "No further functional gains expected that need a therapist's skill",
+  "Maintaining current function does not require the skills of a therapist",
+  "No new condition, decline or change in status since discharge"
+];
+const PP_BUCKET = "private-pay-packets";
+let ppFiles = [];
+let ppAbnBytes = null;
+
+function ppVal(id) { const el = document.getElementById(id); return el ? String(el.value || "").trim() : ""; }
+function ppNum(id) { const v = parseFloat(ppVal(id)); return isFinite(v) ? v : 0; }
+// Helvetica only encodes WinAnsi — drop anything else.
+function ppClean(s) { return String(s || "").replace(/[–—]/g, "-").replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[^\x20-\x7E\xA0-\xFF\n]/g, ""); }
+function ppMoney(n) { return "$" + (Number(n) || 0).toFixed(2); }
+function ppMoneyShort(n) { const v = Number(n) || 0; return "$" + (v % 1 ? v.toFixed(2) : String(v)); }
+function ppFmtDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso + "T12:00:00");
+  return isNaN(d) ? iso : d.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" });
+}
+function ppMdy(iso) { return iso ? iso.slice(5, 7) + "/" + iso.slice(8, 10) + "/" + iso.slice(0, 4) : ""; }
+
+function ppRenderFindings() {
+  document.getElementById("pp-findings").innerHTML = PP_FINDINGS.map((t, i) =>
+    '<label><input type="checkbox" data-pp-find="' + i + '"> <span>' + escHtml(t) + "</span></label>").join("");
+}
+function ppCollect() {
+  const v = {
+    patient: ppVal("pp-patient"), chart: ppVal("pp-chart"), rep: ppVal("pp-rep"), repRel: ppVal("pp-rep-rel"),
+    doc: ppVal("pp-doc"), docFax: ppVal("pp-doc-fax"), orderDate: ppVal("pp-order-date"),
+    pt: ppVal("pp-pt"), assessDate: ppVal("pp-assess-date"), comments: ppVal("pp-comments"),
+    freq: ppNum("pp-freq"), weeks: ppNum("pp-weeks"), deposit: ppNum("pp-deposit"),
+    ratePt: ppNum("pp-rate-pt"), ratePta: ppNum("pp-rate-pta"), billingVia: ppVal("pp-billing-via"),
+    findings: Array.from(document.querySelectorAll("[data-pp-find]")).filter(c => c.checked).map(c => PP_FINDINGS[+c.dataset.ppFind])
+  };
+  v.freqText = v.freq ? (v.freq + " visit" + (v.freq === 1 ? "" : "s") + "/week" + (v.weeks ? " for " + v.weeks + " week" + (v.weeks === 1 ? "" : "s") : "")) : "";
+  return v;
+}
+function ppValidate(v, which) {
+  const miss = [];
+  if (!v.patient) miss.push("patient name");
+  if (which === "all" || which === "note" || which === "letter") {
+    if (!v.pt) miss.push("treating PT");
+    if (!v.orderDate) miss.push("order date");
+    if (!v.assessDate) miss.push("re-assessment date");
+  }
+  if (which === "all" || which === "letter") { if (!v.doc) miss.push("physician name"); }
+  if (which === "all" || which === "note") { if (!v.findings.length && !v.comments) miss.push("at least one PT finding or a comment"); }
+  if (which === "all" || which === "abn" || which === "agreement") { if (!v.ratePt || !v.ratePta) miss.push("PT and PTA rates"); }
+  if (miss.length) { showToast("Fill in: " + miss.join(", ") + ".", "err"); return false; }
+  return true;
+}
+
+// ── Text-page writer (US Letter, Helvetica, wraps + adds pages) ──────
+async function ppWriter(doc) {
+  const font = await doc.embedFont(PDFLib.StandardFonts.Helvetica);
+  const bold = await doc.embedFont(PDFLib.StandardFonts.HelveticaBold);
+  const W = 612, H = 792, left = 64, maxW = 612 - 128;
+  const w = { doc, font, bold, page: null, y: 0, left, maxW };
+  w.newPage = () => { w.page = doc.addPage([W, H]); w.y = H - 64; };
+  w.ensure = (need) => { if (w.y - need < 64) w.newPage(); };
+  w.text = (str, opt) => {
+    const o = Object.assign({ size: 11, f: font, indent: 0, lead: null, gap: 0 }, opt || {});
+    const lead = o.lead || o.size * 1.45;
+    String(ppClean(str)).split("\n").forEach(para => {
+      const words = para.split(/\s+/).filter(Boolean);
+      let line = "";
+      const flush = () => { w.ensure(lead); w.page.drawText(line, { x: left + o.indent, y: w.y, size: o.size, font: o.f }); w.y -= lead; line = ""; };
+      if (!words.length) { w.y -= lead; return; }
+      words.forEach(word => {
+        const t = line ? line + " " + word : word;
+        if (o.f.widthOfTextAtSize(t, o.size) > maxW - o.indent && line) { flush(); line = word; } else line = t;
+      });
+      if (line) flush();
+    });
+    w.y -= o.gap;
+  };
+  w.rule = () => { w.ensure(10); w.page.drawLine({ start: { x: left, y: w.y + 4 }, end: { x: W - left, y: w.y + 4 }, thickness: 0.6, color: PDFLib.rgb(0.6, 0.6, 0.6) }); w.y -= 8; };
+  w.letterhead = () => {
+    w.newPage();
+    w.page.drawText(DCS_ORG.name, { x: left, y: w.y, size: 14, font: bold }); w.y -= 15;
+    w.page.drawText(ppClean(DCS_ORG.addr + "  |  " + DCS_ORG.phone), { x: left, y: w.y, size: 9, font }); w.y -= 10;
+    w.rule(); w.y -= 6;
+  };
+  // "Label: ________" signature line pair
+  w.sigLine = (label, label2) => {
+    w.ensure(40); w.y -= 18;
+    const yy = w.y;
+    w.page.drawLine({ start: { x: left, y: yy }, end: { x: left + 300, y: yy }, thickness: 0.7 });
+    w.page.drawText(ppClean(label), { x: left, y: yy - 11, size: 8.5, font });
+    if (label2) {
+      w.page.drawLine({ start: { x: left + 330, y: yy }, end: { x: W - left, y: yy }, thickness: 0.7 });
+      w.page.drawText(ppClean(label2), { x: left + 330, y: yy - 11, size: 8.5, font });
+    }
+    w.y -= 22;
+  };
+  return w;
+}
+
+// ── 1. PT Non-Skilled Determination ─────────────────────────────────
+async function ppDrawNote(doc, v) {
+  const w = await ppWriter(doc);
+  w.letterhead();
+  w.text("Physical Therapy - Non-Skilled Determination", { size: 15, f: w.bold, gap: 6 });
+  w.text("Patient: " + v.patient + (v.chart ? "     Chart/ID: " + v.chart : ""), { f: w.bold });
+  w.text("Physician order received: " + ppFmtDate(v.orderDate) + (v.doc ? " from " + v.doc : ""));
+  w.text("Treating therapist: " + v.pt + "     Re-assessment date: " + ppFmtDate(v.assessDate), { gap: 8 });
+  w.text("Findings", { f: w.bold, size: 12 });
+  PP_FINDINGS.forEach(t => w.text((v.findings.includes(t) ? "[X]  " : "[  ]  ") + t, { indent: 8 }));
+  w.y -= 6;
+  if (v.comments) { w.text("Comments", { f: w.bold, size: 12 }); w.text(v.comments, { gap: 8 }); }
+  w.text("Determination", { f: w.bold, size: 12 });
+  w.text("Based on my re-assessment, the patient's plan-of-care goals were met as documented at discharge, and continued therapy does not require the skills of a qualified therapist. Continued therapy visits are therefore not medically reasonable and necessary under Medicare Part B.", { gap: 6 });
+  w.text("The patient" + (v.rep ? " (through representative " + v.rep + (v.repRel ? ", " + v.repRel : "") + ")" : "") + " asked to continue therapy visits on a private-pay basis" + (v.freqText ? " (" + v.freqText + ")" : "") + ". A Medicare Advance Beneficiary Notice of Non-coverage (ABN, CMS-R-131) is issued before any private-pay visit. If the patient's condition changes, the patient will be re-evaluated for skilled need.", { gap: 6 });
+  w.sigLine("Therapist signature, credentials", "Date");
+}
+
+// ── 2. CMS ABN (official form) ──────────────────────────────────────
+async function ppAbnTemplate() {
+  if (ppAbnBytes) return ppAbnBytes;
+  const res = await fetch(ABN_TEMPLATE_URL, { cache: "no-store" });
+  if (!res.ok) throw new Error("ABN template missing (" + ABN_TEMPLATE_URL + ")");
+  ppAbnBytes = await res.arrayBuffer();
+  return ppAbnBytes;
+}
+async function ppBuildAbn(v) {
+  const abn = await PDFLib.PDFDocument.load(await ppAbnTemplate());
+  const form = abn.getForm();
+  const font = await abn.embedFont(PDFLib.StandardFonts.Helvetica);
+  const names = form.getFields().map(f => f.getName());
+  Object.values(ABN_FIELDS).concat(["Group1", "Signature"]).forEach(n => {
+    if (!names.includes(n)) throw new Error("ABN template changed (no field '" + n + "') — re-check the CMS form version.");
+  });
+  const freqLine = v.freqText ? "Frequency: " + v.freqText : "Frequency: ___ visits/week for ___ weeks";
+  const weekly = v.freq ? "\n(up to " + ppMoneyShort(v.freq * Math.max(v.ratePt, v.ratePta)) + " per week)" : "";
+  const vals = {
+    [ABN_FIELDS.item]: "Physical therapy visits at home after discharge: PT visits (evaluation, follow-up, re-evaluation, discharge) and PTA follow-up visits.\n" + freqLine,
+    [ABN_FIELDS.reason]: "Your physical therapy goals have been met and documented at discharge. Medicare does not pay for therapy that is no longer medically reasonable and necessary.",
+    [ABN_FIELDS.cost]: ppMoneyShort(v.ratePt) + " per PT visit\n" + ppMoneyShort(v.ratePta) + " per PTA visit" + weekly,
+    [ABN_FIELDS.info]: "See the Private Pay Rate and Payment Agreement for the " + ppMoneyShort(v.deposit) + " deposit and weekly billing terms.\nBilling questions: " + DCS_ORG.short + ", " + DCS_ORG.phone + "."
+  };
+  Object.entries(vals).forEach(([n, text]) => {
+    const f = form.getTextField(n);
+    f.enableMultiline();
+    f.setFontSize(n === ABN_FIELDS.info ? 7.5 : 8.5);
+    f.setText(ppClean(text));
+  });
+  form.updateFieldAppearances(font);
+  // Header: patient name (+ optional ID) and the notifier block over
+  // the italic placeholders (pdf-lib y is measured from the bottom).
+  const page = abn.getPage(0);
+  const H = page.getHeight();
+  page.drawText(ppClean(v.patient), { x: 128, y: H - 31, size: 10.5, font });
+  if (v.chart) page.drawText(ppClean(v.chart), { x: 222, y: H - 44, size: 10, font });
+  page.drawRectangle({ x: 393, y: H - 63, width: 179, height: 43, color: PDFLib.rgb(1, 1, 1) });
+  [DCS_ORG.short, DCS_ORG.addr, "Phone " + DCS_ORG.phone + "  |  TTY: " + DCS_ORG.tty].forEach((line, i) =>
+    page.drawText(ppClean(line), { x: 395, y: H - 31 - i * 12.5, size: 8.5, font }));
+  try { form.flatten(); } catch (e) { console.warn("[pp] ABN flatten failed — printing live fields", e); }
+  return abn;
+}
+
+// ── 3. Private Pay Rate and Payment Agreement ───────────────────────
+async function ppDrawAgreement(doc, v) {
+  const w = await ppWriter(doc);
+  w.letterhead();
+  w.text("Private Pay Rate and Payment Agreement", { size: 16, f: w.bold });
+  w.text("In-home physical and occupational therapy services", { size: 10, gap: 8 });
+  w.text("Patient: " + v.patient, { f: w.bold, gap: 6 });
+  w.text("Service Rates", { f: w.bold, size: 12 });
+  // Rate table
+  const rows = [
+    ["Service and Rate per Visit", "Physical Therapy (PT)", "Occupational Therapy (OT)"],
+    ["Initial Evaluation", ppMoney(v.ratePt), ppMoney(v.ratePt)],
+    ["Re-Evaluation", ppMoney(v.ratePt), ppMoney(v.ratePt)],
+    ["Therapist Follow-up Visit (PT/OT)", ppMoney(v.ratePt), ppMoney(v.ratePt)],
+    ["Therapy Regular Visit (PTA/COTA)", ppMoney(v.ratePta), ppMoney(v.ratePta)],
+    ["Discharge Visit", ppMoney(v.ratePt), ppMoney(v.ratePt)]
+  ];
+  const cols = [w.left, w.left + 250, w.left + 380], rowH = 17;
+  rows.forEach((r, i) => {
+    w.ensure(rowH);
+    if (i === 0) w.page.drawRectangle({ x: w.left - 4, y: w.y - 5, width: w.maxW + 8, height: rowH, color: PDFLib.rgb(0.9, 0.92, 0.95) });
+    r.forEach((c, j) => w.page.drawText(ppClean(c), { x: cols[j], y: w.y, size: 10, font: i === 0 ? w.bold : w.font }));
+    w.y -= rowH;
+  });
+  w.y -= 8;
+  w.text("Billing and Payment Terms", { f: w.bold, size: 12 });
+  w.text("Upfront deposit: A " + ppMoney(v.deposit) + " deposit is required before therapy begins. The deposit is credited toward the patient's therapy charges.", { gap: 4 });
+  w.text("Weekly billing: We send invoices electronically each week" + (v.billingVia ? " via " + v.billingVia : "") + ". Payment is due within seven (7) calendar days of the invoice date.", { gap: 4 });
+  w.text("Accepted payment methods: Credit or debit card, ACH or bank transfer, Zelle, and personal check.", { gap: 8 });
+  w.text("Additional Information", { f: w.bold, size: 12 });
+  w.text("All rates are per in-home visit. Treatment frequency and duration are determined after the initial evaluation. Services are subject to clinician availability and applicable insurance and billing requirements. We refund any unused portion of the deposit when services end, after reconciling outstanding charges.", { gap: 8 });
+  w.text("Visits recommended: " + (v.freqText || "TBD - after initial evaluation"), { f: w.bold, gap: 8 });
+  w.text("[  ]  Medicare beneficiary: I received, reviewed and signed a Medicare Advance Beneficiary Notice of Non-coverage (ABN, CMS-R-131) for these services, chose Option 2, and agree to pay privately. Medicare will not be billed for these visits.", { gap: 8 });
+  w.text("Patient Agreement and Signature", { f: w.bold, size: 12 });
+  w.text("By signing below, I agree to the private pay rates, the " + ppMoney(v.deposit) + " upfront deposit, and the billing and payment terms listed above.", { gap: 4 });
+  w.text("Patient name: " + v.patient);
+  w.sigLine("Patient or representative signature", "Date");
+  w.sigLine("Representative name, if applicable" + (v.rep ? ": " + v.rep : ""), "Relationship" + (v.repRel ? ": " + v.repRel : ""));
+}
+
+// ── 4. Physician notification letter ────────────────────────────────
+async function ppDrawLetter(doc, v) {
+  const w = await ppWriter(doc);
+  w.letterhead();
+  w.text(ppFmtDate(new Date().toISOString().slice(0, 10)), { gap: 10 });
+  w.text("To: " + v.doc + (v.docFax ? "     Fax/phone: " + v.docFax : ""));
+  w.text("Re: " + v.patient + " - physical therapy order dated " + ppFmtDate(v.orderDate), { f: w.bold, gap: 10 });
+  w.text("Dear " + v.doc + ",", { gap: 6 });
+  w.text("Thank you for your order for physical therapy dated " + ppFmtDate(v.orderDate) + ". Our physical therapist, " + v.pt + ", re-assessed " + v.patient + " on " + ppFmtDate(v.assessDate) + ". The plan-of-care goals were met as documented at discharge, and in the therapist's clinical judgment continued therapy does not require the skills of a qualified therapist. It is therefore not considered medically reasonable and necessary under Medicare Part B.", { gap: 6 });
+  w.text("The patient has asked to continue therapy visits on a private-pay basis" + (v.freqText ? " (" + v.freqText + ")" : "") + ". The patient received a Medicare Advance Beneficiary Notice of Non-coverage (ABN) and chose not to have Medicare billed for these visits.", { gap: 6 });
+  w.text("If you believe the patient has a new skilled need, please let us know and we will re-evaluate right away. Please call us at " + DCS_ORG.phone + " with any questions.", { gap: 10 });
+  w.text("Sincerely,", { gap: 4 });
+  w.sigLine(v.pt + " - " + DCS_ORG.name);
+}
+
+async function ppBuildPacket(which) {
+  if (typeof PDFLib === "undefined") throw new Error("PDF library didn't load — hard-refresh and retry.");
+  const v = ppCollect();
+  if (!ppValidate(v, which)) return null;
+  const out = await PDFLib.PDFDocument.create();
+  out.setTitle("Private-pay continuation packet");
+  if (which === "all" || which === "note") await ppDrawNote(out, v);
+  if (which === "all" || which === "abn") {
+    const abn = await ppBuildAbn(v);
+    const [pg] = await out.copyPages(abn, [0]);
+    out.addPage(pg);
+  }
+  if (which === "all" || which === "agreement") await ppDrawAgreement(out, v);
+  if (which === "all" || which === "letter") await ppDrawLetter(out, v);
+  return out;
+}
+
+let ppPrintFrame = null;
+async function ppPrint(which) {
+  try {
+    const out = await ppBuildPacket(which);
+    if (!out) return;
+    const url = URL.createObjectURL(new Blob([await out.save()], { type: "application/pdf" }));
+    setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+    if (ppPrintFrame) ppPrintFrame.remove();
+    const frame = ppPrintFrame = document.createElement("iframe");
+    frame.style.cssText = "position:fixed;right:0;bottom:0;width:0;height:0;border:0;";
+    frame.onload = () => {
+      try { frame.contentWindow.focus(); frame.contentWindow.print(); }
+      catch (e) { window.open(url, "_blank"); showToast("Opened in a new tab — print from there."); }
+    };
+    frame.src = url;
+    document.body.appendChild(frame);
+  } catch (e) { showToast("Couldn't build the packet: " + (e.message || e), "err"); }
+}
+async function ppDownload() {
+  try {
+    const out = await ppBuildPacket("all");
+    if (!out) return;
+    const url = URL.createObjectURL(new Blob([await out.save()], { type: "application/pdf" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "Private-pay packet - " + ppClean(ppVal("pp-patient")).replace(/[^A-Za-z0-9 ,.-]/g, "") + " - " + new Date().toISOString().slice(0, 10) + ".pdf";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  } catch (e) { showToast("Couldn't build the packet: " + (e.message || e), "err"); }
+}
+
+// ── Signed packet archive ───────────────────────────────────────────
+async function loadPpPackets() {
+  try {
+    const { data, error } = await db.from("private_pay_packet_files").select("*").order("uploaded_at", { ascending: false });
+    if (error) throw error;
+    ppFiles = data || [];
+  } catch (e) {
+    ppFiles = null;
+  }
+  renderPpPackets();
+}
+function ppKeepUntil(r) {
+  const d = r.packet_date || String(r.uploaded_at || "").slice(0, 10);
+  if (!d) return "—";
+  return (Number(d.slice(0, 4)) + 5) + d.slice(4) + " +";
+}
+function renderPpPackets() {
+  const tb = document.getElementById("pp-tbody");
+  if (ppFiles === null) {
+    tb.innerHTML = '<tr><td colspan="6" style="color:#b91c1c;padding:14px 8px;">Archive not set up — run migration <b>106_private_pay_packets.sql</b> in the Supabase SQL editor. (Generating and printing work without it.)</td></tr>';
+    return;
+  }
+  const q = ppVal("pp-search").toLowerCase();
+  const rows = ppFiles.filter(r => !q || String(r.patient_name || "").toLowerCase().includes(q));
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="6" style="color:var(--muted);padding:14px 8px;">' + (q ? "No match." : "No signed packets stored yet.") + "</td></tr>";
+    return;
+  }
+  tb.innerHTML = rows.map(r => "<tr>" +
+    "<td>" + escHtml(r.patient_name || "—") + "</td>" +
+    "<td>" + escHtml(r.physician_name || "—") + "</td>" +
+    "<td>" + escHtml(r.pt_name || "—") + "</td>" +
+    "<td>" + (r.packet_date || "—") + "</td>" +
+    '<td title="5 years after care ends — extend if care continued after this packet">' + ppKeepUntil(r) + "</td>" +
+    '<td style="white-space:nowrap;text-align:right;">' +
+      (r.file_path ? '<button class="mini-btn" data-ppact="open" data-id="' + r.id + '">📎 open</button> ' : "") +
+      '<button class="mini-btn" data-ppact="del" data-id="' + r.id + '">🗑</button>' +
+    "</td></tr>").join("");
+}
+async function ppUpload(file) {
+  const patient = ppVal("pp-patient");
+  if (!patient) { showToast("Type the patient name above first — the upload files under it.", "err"); return; }
+  try {
+    const { data: row, error } = await db.from("private_pay_packet_files").insert({
+      patient_name: patient, physician_name: ppVal("pp-doc") || null, pt_name: ppVal("pp-pt") || null,
+      packet_date: ppVal("pp-assess-date") || null, created_by: currentUser ? currentUser.id : null
+    }).select().single();
+    if (error) throw error;
+    const ext = (file.name.split(".").pop() || "pdf").toLowerCase().replace(/[^a-z0-9]/g, "") || "pdf";
+    const path = row.id + "." + ext;
+    const up = await db.storage.from(PP_BUCKET).upload(path, file, { contentType: file.type || "application/pdf", upsert: true });
+    if (up.error) throw new Error("row saved but file upload failed: " + up.error.message);
+    const upd = await db.from("private_pay_packet_files").update({ file_path: path }).eq("id", row.id).select().single();
+    if (!Array.isArray(ppFiles)) ppFiles = [];
+    ppFiles.unshift(upd.data || row);
+    renderPpPackets();
+    showToast("Signed packet stored privately.", "ok");
+  } catch (e) {
+    showToast("Upload failed: " + (e.message || e), "err");
+  } finally {
+    document.getElementById("pp-file").value = "";
+  }
+}
+async function ppOpen(id) {
+  const r = (ppFiles || []).find(x => x.id === id);
+  if (!r || !r.file_path) return;
+  const { data, error } = await db.storage.from(PP_BUCKET).createSignedUrl(r.file_path, 300);
+  if (error || !data) { showToast("Couldn't open: " + (error ? error.message : "no URL"), "err"); return; }
+  window.open(data.signedUrl, "_blank", "noopener");
+}
+async function ppDelete(id) {
+  const r = (ppFiles || []).find(x => x.id === id);
+  if (!r) return;
+  if (!confirm("Delete the stored signed packet for " + (r.patient_name || "this patient") + "?\n\nCMS expects ABNs kept 5 years after care ends. This cannot be undone.")) return;
+  try {
+    if (r.file_path) await db.storage.from(PP_BUCKET).remove([r.file_path]);
+    const { error } = await db.from("private_pay_packet_files").delete().eq("id", id);
+    if (error) throw error;
+    ppFiles = ppFiles.filter(x => x.id !== id);
+    renderPpPackets();
+    showToast("Deleted.", "ok");
+  } catch (e) { showToast("Delete failed: " + (e.message || e), "err"); }
+}
+
+// ══════════════════════════════════════════════════════════════════
 // WIRING
 // ══════════════════════════════════════════════════════════════════
 document.getElementById("login-btn").addEventListener("click", doSignIn);
@@ -693,6 +1136,19 @@ document.getElementById("archive-tbody").addEventListener("click", e => {
   if (b.dataset.sact === "open") openSigned(b.dataset.id);
   else if (b.dataset.sact === "del") deleteSigned(b.dataset.id);
 });
+document.getElementById("pp-print-btn").addEventListener("click", () => ppPrint("all"));
+document.getElementById("pp-dl-btn").addEventListener("click", ppDownload);
+document.getElementById("pp-card").addEventListener("click", e => {
+  const only = e.target.closest("[data-pp-only]");
+  if (only) { ppPrint(only.dataset.ppOnly); return; }
+  const b = e.target.closest("[data-ppact]");
+  if (!b) return;
+  if (b.dataset.ppact === "open") ppOpen(b.dataset.id);
+  else if (b.dataset.ppact === "del") ppDelete(b.dataset.id);
+});
+document.getElementById("pp-upload-btn").addEventListener("click", () => document.getElementById("pp-file").click());
+document.getElementById("pp-file").addEventListener("change", e => { if (e.target.files && e.target.files[0]) ppUpload(e.target.files[0]); });
+document.getElementById("pp-search").addEventListener("input", renderPpPackets);
 document.getElementById("r-parking").value = PARKING_DEFAULT;
 checkSession();
 </script>
