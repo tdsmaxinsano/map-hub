@@ -528,6 +528,18 @@ This section documents the design intent of five interlocking changes. Don't und
 
 ---
 
+## 🧭 Directions tool (territory-planner.html)
+The **🧭 Directions** map chip (after 🎞 Timeline) opens `#dir-overlay` with two sides, 🅰 From and 🅱 To.
+- **Choices on each side:**
+  - 📋 Open referral: from `liveRefs`, loaded through `loadLiveReferrals()` if empty.
+  - 👤 Therapist: `clinician_v2` with `address, lat, lng`, active only. The open clinician is listed first with ★.
+  - ✏️ Typed address: geocoded with `zipAnchoredGeocode` when the text contains a ZIP, otherwise a plain Mapbox geocode biased to Chicago.
+- **Defaults:** 🅰 is a referral and 🅱 is the **clinician whose planner is open**. `dirState.forClin` resets the picks when you switch clinicians. ⇄ swaps the two sides.
+- **Route:** Mapbox Directions `driving-traffic`. `dirDrawRoute` draws `tp-route` (a white casing plus a blue line) and A/B pins, then fits the map to the route.
+  - `#dir-card` floats on the map. It shows drive miles and minutes, straight-line miles, a 🌐 Google Maps link (`/maps/dir/?api=1`, using addresses, or `lat,lng` as a fallback), 📋 Copy, ✏️ Edit and ✕.
+  - The route is redrawn in the map-rebuild `idle` hook.
+- **Privacy:** nothing is stored. With `phiSafeView` on (clinician logins), the referral option is hidden and the therapist list is only themselves.
+
 ## 🧠 Clinician Profiler (territory-planner.html + Field Intelligence)
 
 **Layer 1 — computed facts** (`buildProfileFacts()` in territory-planner.html, always shown, free):
