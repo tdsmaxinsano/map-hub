@@ -1436,10 +1436,23 @@
   async function removeContact(event, contactId, refId) {
     event.stopPropagation();
     if (!confirm("Remove this contact?")) return;
+    var removed = allContacts.find(function(c) { return c.id === contactId; });
     await db.from("referral_contacts").delete().eq("id", contactId);
     allContacts = allContacts.filter(function(c) { return c.id !== contactId; });
     expandedId = refId;
     applyFilters();
+    // Back to where they came from: a clinician who reached the dispatch
+    // through the tray's ✓ Accept returns to Undecided (their original
+    // numbered spot), not under "Accepted" where "Add accepted" would
+    // re-add them. setSuggestTier toggles an active tier off.
+    var st = suggestState[refId];
+    var ref = allReferrals.find(function(r) { return r.id === refId; });
+    if (removed && st && st.candidates && ref) {
+      var key = suggestNameKey(removed.clinician_name);
+      var cand = st.candidates.find(function(c) { return suggestNameKey(c.name) === key; });
+      var t = cand ? getTriage(ref)[cand.clinician_id] : null;
+      if (cand && t && t.t === "accept") await setSuggestTier(refId, cand.clinician_id, "accept");
+    }
   }
 
   // ── Update referral status ──
