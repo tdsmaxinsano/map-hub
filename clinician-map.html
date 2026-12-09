@@ -27281,7 +27281,7 @@
             ? "<div class='rsg-logged'>✓ Logged</div>"
             : "<button type='button' class='rsg-log' onclick='refSuggestLog(" + i + ")'" +
                 (blockReason ? " disabled title='" + escHtml(blockReason) + "'" : " title='Add to this referral as Pending'") + ">➕ Log</button>") +
-          "<button type='button' class='rsg-copy' onclick='refSuggestCopy(" + i + ")' title='Copy a ready-to-send text (no patient details)'>📋 Text</button>" +
+          "<button type='button' class='rsg-copy' onclick='refSuggestCopy(" + i + ")' title='Copy a ready-to-send text (patient last name + address)'>📋 Text</button>" +
         "</div>";
         return "<div class='rsg-card'>" +
           "<div class='rsg-rank'>" + (c.rank || (i + 1)) + "</div>" +
@@ -27353,8 +27353,11 @@
     showToast("➕ Logged " + added + " clinician" + (added === 1 ? "" : "s") + " as Pending", added ? "success" : "warning", 2200);
   }
 
-  // Ready-to-send outreach text. Deliberately no patient name / street
-  // address — just area, ZIP, agency, and discipline.
+  // Ready-to-send outreach text for RingCentral:
+  //   "Hi Ankit, we have a new PTA referral: Norals, 123 Main St, North
+  //    Chicago, IL 60064. Are you available to take it?"
+  // Minimum patient detail by design — last name + address only (no
+  // first name / DOB / agency). No address → area + ZIP fallback.
   function refSuggestCopy(i) {
     var data = _refSuggestData;
     var c = _refSuggestVisible[i];
@@ -27363,13 +27366,20 @@
     var raw = String(c.name || "").trim();
     var first = raw.indexOf(",") !== -1 ? raw.split(",")[1].trim().split(/\s+/)[0] : raw.split(/\s+/)[0];
     first = first ? first.charAt(0).toUpperCase() + first.slice(1).toLowerCase() : "there";
-    var parts = String(ref.address || "").split(",");
-    var p0 = (parts[0] || "").trim();
-    var area = /\d/.test(p0) && parts.length > 1 ? parts[1].trim() : p0;
-    var place = [area, data.zip].filter(Boolean).join(" ");
+    var pn = String(ref.patient_name || "").trim();
+    var last = pn.indexOf(",") !== -1 ? pn.split(",")[0].trim() : (pn.split(/\s+/).pop() || "");
+    last = last.toLowerCase().replace(/(^|[\s'-])([a-z])/g, function(m, a, b) { return a + b.toUpperCase(); });
+    var addr = String(ref.address || "").trim().replace(/[\s,]+$/, "");
+    if (addr && data.zip && addr.indexOf(String(data.zip)) === -1) addr += " " + data.zip;
+    if (!addr) {
+      var parts = String(ref.address || "").split(",");
+      var p0 = (parts[0] || "").trim();
+      var area = /\d/.test(p0) && parts.length > 1 ? parts[1].trim() : p0;
+      addr = [area, data.zip].filter(Boolean).join(" ");
+    }
+    var who = [last, addr].filter(Boolean).join(", ");
     var text = "Hi " + first + ", we have a new " + (c.discipline || "therapy") + " referral" +
-      (place ? " in " + place : "") + (data.agency ? " (" + data.agency + ")" : "") +
-      ". Are you available to take it?";
+      (who ? ": " + who : "") + ". Are you available to take it?";
     var done = function() { showToast("📋 Text copied — paste it into RingCentral", "success", 2000); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done, function() { refCopyFallback(text); done(); });
