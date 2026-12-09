@@ -434,6 +434,7 @@
     .suggest-disc-chip.inact:hover { background: #f1f5f9; }
     .suggest-disc-chip.inact.active { background: #64748b; border-color: #64748b; color: #fff; }
     .suggest-flag.inact { color: #475569; background: #eef2f7; font-weight: 700; }
+    .suggest-tier-btn.copy:hover { background: #eef3fd; color: #2463eb; border-color: #b9cdf6; }
     .suggest-tier-btn.lift { border-color: #f3c0c0; color: #b3261e; font-size: 11px; }
     .suggest-tier-btn.lift:hover { background: #fdeaea; }
     .suggest-tier-btn.lift.requested { background: #fdf6e6; border-color: #e3cd8e; color: #7a5a1a; cursor: default; }
@@ -1964,6 +1965,49 @@
     if (u.indexOf("ST") === 0 || u.indexOf("SLP") === 0) return "st";
     return "gen";
   }
+  // ── Referral outreach text (shared wording: map, Referral Board, planner) ──
+  // "Hi Alex, we have a new PTA referral: Smith, 123 Main St, Chicago,
+  //  Illinois 60601. Are you available to take it?"
+  // Minimum patient detail by design — last name + address only (no first
+  // name / DOB / agency). No emoji and no link, so it stays one plain SMS
+  // as far as possible; phones make the street address tappable themselves.
+  function outreachText(clinName, disc, patientName, address, zip) {
+    var raw = String(clinName || "").trim();
+    var first = raw.indexOf(",") !== -1 ? (raw.split(",")[1] || "").trim().split(/\s+/)[0] : raw.split(/\s+/)[0];
+    first = first ? first.charAt(0).toUpperCase() + first.slice(1).toLowerCase() : "there";
+    var pn = String(patientName || "").trim();
+    var last = pn.indexOf(",") !== -1 ? pn.split(",")[0].trim() : (pn.split(/\s+/).pop() || "");
+    last = last.toLowerCase().replace(/(^|[\s'-])([a-z])/g, function(m, a, b) { return a + b.toUpperCase(); });
+    var addr = String(address || "").trim()
+      .replace(/,\s*(United States( of America)?|USA|U\.S\.A\.?|US)\s*$/i, "")
+      .replace(/[\s,]+$/, "");
+    zip = String(zip || "").trim();
+    if (addr && zip && addr.indexOf(zip) === -1) addr += " " + zip;
+    if (!addr) addr = zip;
+    var who = [last, addr].filter(Boolean).join(", ");
+    return "Hi " + first + ", we have a new " + (disc || "therapy") + " referral" +
+      (who ? ": " + who : "") + ". Are you available to take it?";
+  }
+  function outreachCopy(text, toast) {
+    var done = function() { toast("📋 Text copied — paste it into RingCentral"); };
+    var fallback = function() {
+      var ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); } catch (e) {}
+      ta.remove();
+      done();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+    else fallback();
+  }
+  function suggestCopyText(refId, clinicianId) {
+    var st = suggestState[refId];
+    var c = st && (st.candidates || []).find(function(x) { return String(x.clinician_id) === String(clinicianId); });
+    var ref = allReferrals.find(function(r) { return String(r.id) === String(refId); });
+    if (!c || !ref) { showToast("Couldn't build the text — refresh suggestions"); return; }
+    outreachCopy(outreachText(c.name, c.discipline, ref.patient_name, ref.address, zipFromAddress(ref.address)), showToast);
+  }
   function suggestStars(rating) {
     var n = Number(rating);
     if (!n || isNaN(n) || n < 1) return "";
@@ -2332,6 +2376,8 @@
               (c._liftRequested ? "⏳" : "🔓") + "</button>"
             : tierBtn("accept", "✓", "Accept — queue for dispatch")) +
           tierBtn("maybe", "?", "Potential — keep on the bench") +
+          "<button class='suggest-tier-btn copy' title='Copy a ready-to-send text (patient last name + address) for RingCentral' " +
+            "onclick='event.stopPropagation();suggestCopyText(\"" + refId + "\",\"" + c.clinician_id + "\")'>📋</button>" +
           tierBtn("reject", "✕", "Reject") +
         "</div>" +
       "</div>";

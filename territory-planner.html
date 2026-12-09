@@ -5532,6 +5532,49 @@ async function loadLiveReferrals() {
   return true;
 }
 
+// ── Referral outreach text (shared wording: map, Referral Board, planner) ──
+// "Hi Alex, we have a new PTA referral: Smith, 123 Main St, Chicago,
+//  Illinois 60601. Are you available to take it?"
+// Minimum patient detail by design — last name + address only (no first
+// name / DOB / agency). No emoji and no link, so it stays one plain SMS
+// as far as possible; phones make the street address tappable themselves.
+function outreachText(clinName, disc, patientName, address, zip) {
+  var raw = String(clinName || "").trim();
+  var first = raw.indexOf(",") !== -1 ? (raw.split(",")[1] || "").trim().split(/\s+/)[0] : raw.split(/\s+/)[0];
+  first = first ? first.charAt(0).toUpperCase() + first.slice(1).toLowerCase() : "there";
+  var pn = String(patientName || "").trim();
+  var last = pn.indexOf(",") !== -1 ? pn.split(",")[0].trim() : (pn.split(/\s+/).pop() || "");
+  last = last.toLowerCase().replace(/(^|[\s'-])([a-z])/g, function(m, a, b) { return a + b.toUpperCase(); });
+  var addr = String(address || "").trim()
+    .replace(/,\s*(United States( of America)?|USA|U\.S\.A\.?|US)\s*$/i, "")
+    .replace(/[\s,]+$/, "");
+  zip = String(zip || "").trim();
+  if (addr && zip && addr.indexOf(zip) === -1) addr += " " + zip;
+  if (!addr) addr = zip;
+  var who = [last, addr].filter(Boolean).join(", ");
+  return "Hi " + first + ", we have a new " + (disc || "therapy") + " referral" +
+    (who ? ": " + who : "") + ". Are you available to take it?";
+}
+function outreachCopy(text, toast) {
+  var done = function() { toast("📋 Text copied — paste it into RingCentral"); };
+  var fallback = function() {
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); } catch (e) {}
+    ta.remove();
+    done();
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+  else fallback();
+}
+// Live-referral popup → text the clinician whose planner is open.
+function liveRefText(id) {
+  const r = liveRefs.find(x => String(x.id) === String(id));
+  if (!r || !clinician) { showToast("Referral not found — toggle Live referrals again"); return; }
+  outreachCopy(outreachText(clinician.name, clinician.discipline, r.patient_name, r.address, liveRefZip(r)), showToast);
+}
+
 function liveRefZip(r) {
   return String(r.zip || r.zip_code || (String(r.address || "").match(/\b(\d{5})(?:-\d{4})?\b(?!.*\b\d{5}\b)/) || [])[1] || "").trim();
 }
@@ -5593,7 +5636,9 @@ function drawLiveReferrals() {
         (Number(pr.covered) === 1
           ? "<span style='color:#166534;font-weight:700'>✓ ZIP " + esc(pr.zip) + " is in this clinician's TB coverage</span>"
           : "<span style='color:#92400e'>ZIP " + esc(pr.zip || "?") + " not in this clinician's TB coverage</span>") +
-        "<div style='margin-top:6px'><a href='referrals.html' target='_blank' rel='noopener' style='font-weight:700'>Open Referral Board ↗</a></div></div>"
+        "<div style='margin-top:6px'><a href='referrals.html' target='_blank' rel='noopener' style='font-weight:700'>Open Referral Board ↗</a>" +
+        (clinician ? " · <a href='#' onclick='liveRefText(\"" + esc(pr.id) + "\");return false' style='font-weight:700'>📋 Copy text</a>" : "") +
+        "</div></div>"
       ).addTo(tpMap);
     });
     tpMap.on("mouseenter", "tp-live-refs-dot", () => { tpMap.getCanvas().style.cursor = "pointer"; });
@@ -5825,7 +5870,7 @@ async function dirResolve(key) {
     if (!r) return { err: "Pick a referral" };
     const lat = toNum(r.lat), lng = toNum(r.lng);
     if (lat == null || lng == null) return { err: "That referral has no map location" };
-    return { lat, lng, addr: fmtAddr(r.address) || "", label: (fmtName(r.patient_name) || "Referral") + " (ZIP " + liveRefZip(r) + ")", kind: "ref" };
+    return { lat, lng, addr: fmtAddr(r.address) || "", label: (fmtName(r.patient_name) || "Referral") + " (ZIP " + liveRefZip(r) + ")", kind: "ref", ref: r };
   }
   if (side.mode === "clin") {
     const c = (dirClins || []).find(x => String(x.id) === side.clinId);
@@ -5837,7 +5882,7 @@ async function dirResolve(key) {
       if (!g) return { err: "Couldn't locate " + fmtName(c.name) + "'s address" };
       lat = g.lat; lng = g.lng;
     }
-    return { lat, lng, addr: fmtAddr(c.address) || "", label: fmtName(c.name) + (c.discipline ? " (" + c.discipline + ")" : ""), kind: "clin" };
+    return { lat, lng, addr: fmtAddr(c.address) || "", label: fmtName(c.name) + (c.discipline ? " (" + c.discipline + ")" : ""), kind: "clin", clin: c };
   }
   const text = String(side.text || "").trim();
   if (!text) return { err: "Type an address" };
@@ -5949,11 +5994,25 @@ function dirDrawRoute(fit) {
       <div class="dir-acts">
         <a class="mv-btn primary" style="text-decoration:none" href="${esc(dirGoogleUrl())}" target="_blank" rel="noopener">🌐 Google Maps</a>
         <button type="button" class="mv-btn" onclick="copyDirections()">📋 Copy</button>
+        ${dirTextPair() ? `<button type="button" class="mv-btn" title="Copy a ready-to-send RingCentral text for this therapist about this referral" onclick="dirCopyText()">💬 Text</button>` : ""}
         <button type="button" class="mv-btn" onclick="openDirections()">✏️ Edit</button>
         <button type="button" class="mv-btn" onclick="clearDirections()">✕</button>
       </div>`;
     wrap.appendChild(card);
   }
+}
+
+// Therapist on one side + referral on the other → outreach text.
+function dirTextPair() {
+  if (!dirRoute) return null;
+  const sides = [dirRoute.a, dirRoute.b];
+  const cl = sides.find(p => p.clin), rf = sides.find(p => p.ref);
+  return cl && rf ? { clin: cl.clin, ref: rf.ref } : null;
+}
+function dirCopyText() {
+  const pair = dirTextPair();
+  if (!pair) return;
+  outreachCopy(outreachText(pair.clin.name, pair.clin.discipline, pair.ref.patient_name, pair.ref.address, liveRefZip(pair.ref)), showToast);
 }
 
 function clearDirections() {
