@@ -130,6 +130,12 @@
     .ref-row.urgent-low  td:first-child { border-left: 3px solid var(--green); }
 
     .patient-name { font-weight: 600; color: var(--text); }
+    .medb-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; font-size: 10.5px; font-weight: 800; letter-spacing: .03em; vertical-align: 1px; }
+    .prog-toggle { display: flex; gap: 6px; }
+    .prog-toggle label { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; background: #fff; }
+    .prog-toggle input { display: none; }
+    .prog-toggle label:has(input:checked) { border-color: #2463eb; background: #eef4ff; color: #1d4ed8; }
+    .prog-toggle label.medb:has(input:checked) { border-color: #0284c7; background: #e0f2fe; color: #0369a1; }
     .patient-addr { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
     /* discipline tags */
@@ -578,6 +584,11 @@
     <select class="filter-select" id="filter-agency" onchange="applyFilters()">
       <option value="">All Agencies</option>
     </select>
+    <select class="filter-select" id="filter-program" onchange="applyFilters()">
+      <option value="">All Types</option>
+      <option value="home_health">🏠 Home health</option>
+      <option value="medb">🩺 Med B (Strata)</option>
+    </select>
     <select class="filter-select" id="filter-disc" onchange="applyFilters()">
       <option value="">All Disciplines</option>
       <option value="PT/PTA">PT / PTA</option>
@@ -660,6 +671,13 @@
         <input type="text" id="nr-address" placeholder="Full address with city, state, zip" oninput="onAddressInput()" autocomplete="off">
         <div class="addr-suggest" id="addr-suggest" style="display:none"></div>
       </div>
+      <div class="form-field full">
+        <label>Type</label>
+        <div class="prog-toggle">
+          <label><input type="radio" name="nr-program" id="nr-prog-hh" value="home_health" checked onchange="onNewRefProgram()"> 🏠 Home health (agency)</label>
+          <label class="medb"><input type="radio" name="nr-program" id="nr-prog-medb" value="medb" onchange="onNewRefProgram()"> 🩺 Med B (Strata)</label>
+        </div>
+      </div>
       <div class="form-field">
         <label>Agency</label>
         <div id="nr-agency-wrap">
@@ -672,6 +690,7 @@
         <label>Source</label>
         <select id="nr-source">
           <option value="TherapyBoss">TherapyBoss</option>
+          <option value="Strata">Strata</option>
           <option value="gchat">Group Chat</option>
           <option value="phone">Phone Call</option>
           <option value="email">Email</option>
@@ -865,11 +884,13 @@
     var status = document.getElementById("filter-status").value;
     var agency = document.getElementById("filter-agency").value;
     var disc   = document.getElementById("filter-disc").value;
+    var prog   = (document.getElementById("filter-program") || {}).value || "";
 
     var filtered = allReferrals.filter(function(r) {
       if (status && r.status !== status) return false;
       if (agency && r.agency !== agency) return false;
       if (disc && !(r.disciplines || []).includes(disc)) return false;
+      if (prog && refProgram(r) !== prog) return false;
       if (search) {
         var hay = ((r.patient_name || "") + " " + (r.address || "")).toLowerCase();
         if (!hay.includes(search)) return false;
@@ -954,7 +975,8 @@
       var ageCls = ageClass(days, ref.status);
       var ageHtml = "<span class='age-chip " + ageCls + "'>" + ageLabel(days) + "</span>";
 
-      tr.innerHTML = "<td><div class='patient-name'>" + esc(ref.patient_name) + "</div>" +
+      tr.innerHTML = "<td><div class='patient-name'>" + esc(ref.patient_name) +
+        (refProgram(ref) === "medb" ? "<span class='medb-badge' title='Medicare Part B — billed through Strata'>🩺 MED B</span>" : "") + "</div>" +
         (ref.address ? "<div class='patient-addr'>" + esc(ref.address) + "</div>" : "") +
         (ref.flags ? "<div style='font-size:11px;color:#8b5cf6;margin-top:2px;'>⚑ " + esc(ref.flags) + "</div>" : "") +
         "</td>" +
@@ -1080,6 +1102,10 @@
         "<h4>Dispatch: " + esc(ref.patient_name) + (ref.notes ? " — <span style='font-weight:400;color:var(--muted)'>" + esc(ref.notes) + "</span>" : "") + "</h4>" +
         "<div class='detail-actions'>" +
           (hasContacts ? "<button class='btn-audit' id='audit-btn-" + ref.id + "' onclick='auditReferralClinicians(\"" + ref.id + "\")'>🔍 Audit</button>" : "") +
+          "<select class='filter-select' title='Referral type' onchange='updateReferralProgram(\"" + ref.id + "\",this.value)' onclick='event.stopPropagation()'>" +
+            "<option value='home_health'" + (refProgram(ref) === "home_health" ? " selected" : "") + ">🏠 Home health</option>" +
+            "<option value='medb'" + (refProgram(ref) === "medb" ? " selected" : "") + ">🩺 Med B (Strata)</option>" +
+          "</select>" +
           "<select class='filter-select' onchange='updateReferralStatus(\"" + ref.id + "\",this.value)' onclick='event.stopPropagation()'>" +
             "<option value='open'" + (ref.status === "open" ? " selected" : "") + ">Open</option>" +
             "<option value='staffed'" + (ref.status === "staffed" ? " selected" : "") + ">Staffed</option>" +
@@ -1522,6 +1548,36 @@
   }
 
   // ── New Referral Modal ──
+  // ── Program: 🏠 Home health (agency) vs 🩺 Med B (Strata) — migration 107 ──
+  var MEDB_AGENCY = "Dependable Care Staffing";
+  function refProgram(r) { return r && r.program === "medb" ? "medb" : "home_health"; }
+  function onNewRefProgram() {
+    var medb = document.getElementById("nr-prog-medb").checked;
+    var ag = document.getElementById("nr-agency-input");
+    var src = document.getElementById("nr-source");
+    if (medb) {
+      if (!ag.value.trim()) ag.value = MEDB_AGENCY;
+      if (src.value === "TherapyBoss") src.value = "Strata";
+    } else if (ag.value.trim() === MEDB_AGENCY) {
+      ag.value = "";
+    }
+  }
+  async function updateReferralProgram(refId, prog) {
+    var ref = allReferrals.find(function(r) { return r.id === refId; });
+    var prev = ref ? ref.program : null;
+    var out = await db.from("referrals").update({ program: prog }).eq("id", refId);
+    if (out.error) {
+      showToast(/program/i.test(out.error.message || "") ? "Run migration 107 first (referral type column)" : "Error: " + out.error.message);
+      if (ref) ref.program = prev;
+      expandedId = refId; applyFilters();
+      return;
+    }
+    if (ref) ref.program = prog;
+    expandedId = refId;
+    applyFilters();
+    showToast(prog === "medb" ? "🩺 Marked as Med B (Strata)" : "🏠 Marked as Home health");
+  }
+
   async function openNewReferral() {
     // Set today's date
     document.getElementById("nr-date").value = new Date().toISOString().slice(0,10);
@@ -1537,6 +1593,7 @@
     ["disc-pt","disc-ot","disc-st"].forEach(function(id) {
       document.getElementById(id).checked = false;
     });
+    document.getElementById("nr-prog-hh").checked = true;
     loadAgencyNames(); // preload in background
     document.getElementById("new-referral-modal").style.display = "flex";
     setTimeout(function() { document.getElementById("nr-patient").focus(); }, 100);
@@ -1795,7 +1852,9 @@
       } catch(e) { console.warn("Geocode failed", e); }
     }
 
-    var { data: ref, error } = await db.from("referrals").insert({
+    var program = document.getElementById("nr-prog-medb").checked ? "medb" : "home_health";
+    if (program === "medb" && !agency) agency = MEDB_AGENCY;
+    var newRow = {
       patient_name: patient,
       address: address,
       lat: lat, lng: lng,
@@ -1804,8 +1863,17 @@
       disciplines: disciplines,
       notes: notes || null,
       flags: flags || null,
-      referral_date: date || new Date().toISOString().slice(0,10)
-    }).select().single();
+      referral_date: date || new Date().toISOString().slice(0,10),
+      program: program
+    };
+    var { data: ref, error } = await db.from("referrals").insert(newRow).select().single();
+    if (error && /program/i.test(error.message || "")) {
+      // Migration 107 not applied yet — save without the type, say so.
+      delete newRow.program;
+      var retry = await db.from("referrals").insert(newRow).select().single();
+      ref = retry.data; error = retry.error;
+      if (!error) showToast("Saved — but run migration 107 to record Med B vs Home health");
+    }
 
     if (error) { errEl.textContent = "Error: " + error.message; return; }
 
@@ -2772,12 +2840,14 @@
     var status = document.getElementById("filter-status").value;
     var agency = document.getElementById("filter-agency").value;
     var disc   = document.getElementById("filter-disc").value;
+    var prog   = (document.getElementById("filter-program") || {}).value || "";
 
     var toPlot = allReferrals.filter(function(r) {
       if (!r.lat || !r.lng) return false;
       if (status && r.status !== status) return false;
       if (agency && r.agency !== agency) return false;
       if (disc && !(r.disciplines || []).includes(disc)) return false;
+      if (prog && refProgram(r) !== prog) return false;
       if (search) {
         var hay = ((r.patient_name || "") + " " + (r.address || "")).toLowerCase();
         if (!hay.includes(search)) return false;
