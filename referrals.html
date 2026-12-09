@@ -196,6 +196,13 @@
     .contact-notes-input:hover { border-color: var(--border); background: var(--bg); }
     .contact-notes-input:focus { border-color: var(--accent2); background: #fff; color: var(--text); font-style: normal; }
     .contact-time { font-size: 11px; color: var(--muted); margin-top: 6px; }
+    .contact-tools { display: flex; gap: 6px; margin-top: 8px; }
+    .contact-tools button { flex: 1; padding: 5px 8px; border: 1px solid var(--border); background: #fff; border-radius: 6px; font-size: 11.5px; font-weight: 700; color: #1e3a8a; cursor: pointer; }
+    .contact-tools button:hover { background: #eef3fd; border-color: #b9cdf6; }
+    .contact-tools button:disabled { opacity: .5; cursor: default; }
+    .contact-route { margin-top: 6px; font-size: 11.5px; color: #334155; line-height: 1.45; }
+    .contact-route b { color: #0b1f44; font-size: 12.5px; }
+    .contact-route a { font-weight: 700; color: #2463eb; text-decoration: none; }
     .btn-remove-contact { background: none; border: none; color: var(--muted); cursor: pointer; font-size: 14px; padding: 2px 4px; }
     .btn-remove-contact:hover { color: var(--red); }
     .btn-delete-ref {
@@ -1042,6 +1049,11 @@
           " onblur='updateContactNotes(\"" + c.id + "\",this.value,\"" + ref.id + "\")'" +
           " onkeydown='if(event.key===\"Enter\"){this.blur();}' onclick='event.stopPropagation()'>" +
         "<div class='contact-time'>" + formatTime(c.contacted_at) + "</div>" +
+        "<div class='contact-tools'>" +
+          "<button type='button' title='Copy a ready-to-send RingCentral text' onclick='event.stopPropagation();contactCopyText(\"" + c.id + "\")'>💬 Text</button>" +
+          "<button type='button' id='cdir-btn-" + c.id + "' title='Drive distance + time from their home to the patient' onclick='event.stopPropagation();contactDirections(\"" + c.id + "\")'>🚗 Directions</button>" +
+        "</div>" +
+        "<div class='contact-route' id='croute-" + c.id + "'>" + (contactRouteCache[c.id] || "") + "</div>" +
         "</div>";
     }).join("");
 
@@ -2077,6 +2089,52 @@
   // Minimum patient detail by design — last name + address only (no first
   // name / DOB / agency). No emoji and no link, so it stays one plain SMS
   // as far as possible; phones make the street address tappable themselves.
+  // ── Dispatch card tools: 💬 Text + 🚗 Directions ──
+  var contactRouteCache = {};   // contact id → result html (kept across re-renders)
+  function contactCopyText(contactId) {
+    var c = allContacts.find(function(x) { return x.id === contactId; });
+    var ref = c && allReferrals.find(function(r) { return r.id === c.referral_id; });
+    if (!c || !ref) return;
+    outreachCopy(outreachText(c.clinician_name, c.discipline, ref.patient_name, ref.address, zipFromAddress(ref.address)), showToast);
+  }
+  async function contactDirections(contactId) {
+    var c = allContacts.find(function(x) { return x.id === contactId; });
+    var ref = c && allReferrals.find(function(r) { return r.id === c.referral_id; });
+    if (!c || !ref) return;
+    var clin = contactDirMatch(c.clinician_name);
+    var cla = clin ? Number(clin.lat) : NaN, clo = clin ? Number(clin.lng) : NaN;
+    var rla = Number(ref.lat), rlo = Number(ref.lng);
+    if (!clin || clin.lat == null || !isFinite(cla) || !isFinite(clo)) { showToast("No home location on file for " + fmtClinName(c.clinician_name)); return; }
+    if (ref.lat == null || !isFinite(rla) || !isFinite(rlo)) { showToast("This referral has no map location"); return; }
+    var btn = document.getElementById("cdir-btn-" + contactId);
+    if (btn) { btn.disabled = true; btn.textContent = "⏳ Routing…"; }
+    var gmaps = "https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=" + encodeURIComponent(cla + "," + clo) +
+      "&destination=" + encodeURIComponent(String(ref.address || (rla + "," + rlo)).replace(/,\s*(United States( of America)?|USA|US)\s*$/i, ""));
+    var html;
+    try {
+      var res = await fetch("https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" + clo + "," + cla + ";" + rlo + "," + rla +
+        "?overview=false&access_token=" + encodeURIComponent(MAPBOX_TOKEN));
+      var data = await res.json();
+      var rt = data && data.routes && data.routes[0];
+      var straight = contactMilesBetween(cla, clo, rla, rlo);
+      if (rt) {
+        var mins = Math.round(rt.duration / 60);
+        var t = mins < 60 ? mins + " min" : Math.floor(mins / 60) + " h " + String(mins % 60).padStart(2, "0") + " min";
+        html = "<b>🚗 " + (rt.distance / 1609.344).toFixed(1) + " mi · ~" + t + "</b><br>" +
+          straight.toFixed(1) + " mi straight line · current traffic<br>";
+      } else {
+        html = "No drive route found (" + straight.toFixed(1) + " mi straight line)<br>";
+      }
+    } catch (e) {
+      html = "Couldn't get the route right now<br>";
+    }
+    html += "<a href='" + esc(gmaps) + "' target='_blank' rel='noopener' onclick='event.stopPropagation()'>🌐 Open in Google Maps ↗</a>";
+    contactRouteCache[contactId] = html;
+    var box = document.getElementById("croute-" + contactId);
+    if (box) box.innerHTML = html;
+    if (btn) { btn.disabled = false; btn.textContent = "🚗 Directions"; }
+  }
+
   function outreachText(clinName, disc, patientName, address, zip) {
     var raw = String(clinName || "").trim();
     var first = raw.indexOf(",") !== -1 ? (raw.split(",")[1] || "").trim().split(/\s+/)[0] : raw.split(/\s+/)[0];
