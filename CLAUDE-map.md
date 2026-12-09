@@ -528,6 +528,14 @@ This section documents the design intent of five interlocking changes. Don't und
 
 ---
 
+## 🗂 Territory map chip rows (territory-planner.html)
+`renderMapLayerChips()` builds three arrays, rendered as labeled `.ml-row`s:
+- **👁 Show:** layers, then Live referrals, then Requested and Compare.
+- **🛠 Tools:** Ruler, Lens (with its controls), Typical reach, Timeline and Directions (armed while a route is shown).
+- **✏️ Edit territory:** only when `canEditPlan()`. Holds 📍 Verify locations, Stage adds/removals and No-go zones, each with its inline controls.
+
+`chips` points at the row currently being filled.
+
 ## 🧭 Directions tool (territory-planner.html)
 The **🧭 Directions** map chip (after 🎞 Timeline) opens `#dir-overlay` with two sides, 🅰 From and 🅱 To.
 - **Choices on each side:**
