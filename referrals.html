@@ -2472,7 +2472,8 @@
               " — can&#39;t be dispatched. Click to request a restriction lift (creates an admin task).' " +
               "onclick='event.stopPropagation();requestRestrictionLift(\"" + refId + "\",\"" + c.clinician_id + "\")'>" +
               (c._liftRequested ? "⏳" : "🔓") + "</button>"
-            : tierBtn("accept", "✓", "Accept — queue for dispatch")) +
+            : "<button class='suggest-tier-btn accept' title='Add straight to the dispatch' " +
+                "onclick='event.stopPropagation();suggestDispatchNow(\"" + refId + "\",\"" + c.clinician_id + "\")'>✓</button>") +
           tierBtn("maybe", "?", "Potential — keep on the bench") +
           "<button class='suggest-tier-btn copy' title='Copy a ready-to-send text (patient last name + address) for RingCentral' " +
             "onclick='event.stopPropagation();suggestCopyText(\"" + refId + "\",\"" + c.clinician_id + "\")'>📋</button>" +
@@ -2517,9 +2518,41 @@
     var foot = "<div class='suggest-foot'>" +
       (acceptTotal
         ? "<button class='suggest-add-btn' onclick='event.stopPropagation();commitSuggestions(\"" + refId + "\")'>＋ Add accepted (" + acceptTotal + ") to dispatch</button>"
-        : "<span class='suggest-foot-hint'>✓-mark clinicians to queue them for dispatch</span>") +
+        : "<span class='suggest-foot-hint'>✓ adds a clinician straight to the dispatch</span>") +
       "</div>";
     el.innerHTML = shell(body, foot, discChips);
+  }
+
+  // ✓ on a suggestion card → straight onto the dispatch (no "Add
+  // accepted" step). Also records the ✓ tier, so ✕ on the contact card
+  // returns them to their Suggested spot (removeContact clears it).
+  var suggestDispatchBusy = {};
+  async function suggestDispatchNow(refId, clinicianId) {
+    var st = suggestState[refId];
+    var ref = allReferrals.find(function(r) { return r.id === refId; });
+    var c = st && (st.candidates || []).find(function(x) { return String(x.clinician_id) === String(clinicianId); });
+    if (!ref || !c) return;
+    if (suggestBlocked(c)) { showToast("⛔ " + fmtClinName(c.name) + " is " + suggestBlockedLabel(refId, c) + " — request a lift (🔓) first"); return; }
+    var key = suggestNameKey(c.name);
+    if (allContacts.some(function(x) { return x.referral_id === refId && suggestNameKey(x.clinician_name) === key; })) return;
+    var busyKey = refId + ":" + clinicianId;
+    if (suggestDispatchBusy[busyKey]) return;
+    suggestDispatchBusy[busyKey] = true;
+    try {
+      var out = await db.from("referral_contacts").insert({
+        referral_id: refId, clinician_name: fmtClinName(c.name),
+        discipline: c.discipline || "PT", response: "waiting", notes: null
+      }).select().single();
+      if (out.error) { showToast("Error adding: " + out.error.message); return; }
+      allContacts.push(out.data);
+      var t = getTriage(ref)[c.clinician_id];
+      if (!t || t.t !== "accept") await setSuggestTier(refId, c.clinician_id, "accept");
+      expandedId = refId;
+      applyFilters();
+      showToast("✓ " + fmtClinName(c.name) + " added to dispatch");
+    } finally {
+      delete suggestDispatchBusy[busyKey];
+    }
   }
 
   async function commitSuggestions(refId) {
