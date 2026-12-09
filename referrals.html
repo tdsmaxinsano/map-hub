@@ -178,6 +178,12 @@
     .contact-avatar { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; border: 2px solid #fff; box-shadow: 0 0 0 1px var(--border); background: #e8eef8; flex-shrink: 0; }
     .contact-avatar.initials { display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: #1e3a8a; }
     .contact-disc { font-size: 11px; color: var(--muted); }
+    /* Therapist vs assistant at a glance: light blue = PT / OT / ST,
+       light lavender = PTA / OTA (assistant), with a matching left edge. */
+    .contact-card.ther { background: #f3f7ff; border-color: #cddcf7; border-left: 4px solid #2463eb; }
+    .contact-card.asst { background: #f7f2ff; border-color: #ddd0f5; border-left: 4px solid #7c3aed; }
+    .contact-card.ther .contact-disc { color: #1d4ed8; font-weight: 700; }
+    .contact-card.asst .contact-disc { color: #6d28d9; font-weight: 700; }
     .contact-response { font-size: 12px; margin-top: 4px; }
     .contact-notes { font-size: 11px; color: var(--muted); margin-top: 4px; font-style: italic; }
     .contact-notes-input {
@@ -1012,7 +1018,9 @@
             }).join("") + "</div>";
         }
       }
-      return "<div class='contact-card' data-contact-id='" + c.id + "'>" +
+      var discU = String(c.discipline || "").toUpperCase().trim();
+      var roleCls = /^(PTA|OTA|COTA|STA|SLPA)$/.test(discU) ? " asst" : (/^(PT|OT|ST|SLP)$/.test(discU) ? " ther" : "");
+      return "<div class='contact-card" + roleCls + "' data-contact-id='" + c.id + "' title='" + (roleCls === " asst" ? "Assistant" : roleCls === " ther" ? "Therapist" : "") + "'>" +
         "<div class='contact-card-header'>" +
           "<div>" +
             "<div class='contact-name'>" + esc(fmtClinName(c.clinician_name)) + "</div>" +
