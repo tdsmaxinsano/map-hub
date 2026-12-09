@@ -5685,17 +5685,17 @@ function dirClinsOrdered() {
 }
 
 async function openDirections() {
-  // Defaults follow the planner: 🅱 = the clinician whose territory is
-  // open. Switching to another clinician resets the picks.
+  // Defaults follow the real trip: 🅰 = the open clinician's home,
+  // 🅱 = the patient (referral). Switching to another clinician resets the picks.
   const openId = clinician ? String(clinician.id) : "";
   if (dirState && dirState.forClin !== openId) dirState = null;
   if (!dirState) {
     dirState = {
-      a: dirNewSide(phiSafeView ? "text" : "ref"),
-      b: dirNewSide("clin"),
+      a: dirNewSide("clin"),
+      b: dirNewSide(phiSafeView ? "text" : "ref"),
       filterA: "", filterB: "", forClin: openId
     };
-    if (clinician) dirState.b.clinId = String(clinician.id);
+    if (clinician) dirState.a.clinId = String(clinician.id);
   }
   dirEnsureOverlay();
   dirRender();
@@ -5923,7 +5923,7 @@ function dirDrawRoute(fit) {
     layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 9 } });
   tpMap.addLayer({ id: "tp-route-line", type: "line", source: "tp-route",
     layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#2463eb", "line-width": 5 } });
-  [["A", dirRoute.a, "#d97706"], ["B", dirRoute.b, "#0b1f44"]].forEach(([t, p, col]) => {
+  [["A", dirRoute.a, "#0b1f44"], ["B", dirRoute.b, "#d97706"]].forEach(([t, p, col]) => {
     const el = document.createElement("div");
     el.className = "dir-pin";
     el.style.background = col;
@@ -5944,8 +5944,8 @@ function dirDrawRoute(fit) {
     card.id = "dir-card";
     card.innerHTML = `<div class="dir-big">🚗 ${dirRoute.miles.toFixed(1)} mi · ~${esc(dirFmtMins(dirRoute.mins))}</div>
       <div class="dir-row" style="color:var(--muted)">${dirRoute.straight.toFixed(1)} mi straight line · current traffic</div>
-      <div class="dir-row"><b style="color:#d97706">🅰</b> ${esc(dirRoute.a.label)}</div>
-      <div class="dir-row"><b style="color:#0b1f44">🅱</b> ${esc(dirRoute.b.label)}</div>
+      <div class="dir-row"><b style="color:#0b1f44">🅰</b> ${esc(dirRoute.a.label)}</div>
+      <div class="dir-row"><b style="color:#d97706">🅱</b> ${esc(dirRoute.b.label)}</div>
       <div class="dir-acts">
         <a class="mv-btn primary" style="text-decoration:none" href="${esc(dirGoogleUrl())}" target="_blank" rel="noopener">🌐 Google Maps</a>
         <button type="button" class="mv-btn" onclick="copyDirections()">📋 Copy</button>
