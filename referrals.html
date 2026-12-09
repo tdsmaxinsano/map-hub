@@ -1084,6 +1084,9 @@
           "<button type='button' title='Copy a ready-to-send RingCentral text' onclick='event.stopPropagation();contactCopyText(\"" + c.id + "\")'>💬 Text</button>" +
           "<button type='button' id='cdir-btn-" + c.id + "' title='Drive distance + time from their home to the patient' onclick='event.stopPropagation();contactDirections(\"" + c.id + "\")'>🚗 Directions</button>" +
         "</div>" +
+        "<div class='contact-tools'>" +
+          "<button type='button' title='Open this clinician in the Territory Finder with the route to this patient' onclick='event.stopPropagation();contactOpenTerritory(\"" + c.id + "\")'>🗺 Open in Territory Finder</button>" +
+        "</div>" +
         "<div class='contact-route' id='croute-" + c.id + "'>" + (contactRouteCache[c.id] || "") + "</div>" +
         "</div>";
     }).join("");
@@ -2215,6 +2218,16 @@
   // as far as possible; phones make the street address tappable themselves.
   // ── Dispatch card tools: 💬 Text + 🚗 Directions ──
   var contactRouteCache = {};   // contact id → result html (kept across re-renders)
+  // 🗺 → territory-planner.html for this clinician; &ref= makes the
+  // planner draw the drive route from their home to this patient.
+  function contactOpenTerritory(contactId) {
+    var c = allContacts.find(function(x) { return x.id === contactId; });
+    if (!c) return;
+    var clin = contactDirMatch(c.clinician_name);
+    if (!clin) { showToast(fmtClinName(c.clinician_name) + " isn't in the clinician directory"); return; }
+    window.open("territory-planner.html?clinician=" + encodeURIComponent(clin.id) +
+      "&ref=" + encodeURIComponent(c.referral_id), "_blank", "noopener");
+  }
   function contactCopyText(contactId) {
     var c = allContacts.find(function(x) { return x.id === contactId; });
     var ref = c && allReferrals.find(function(r) { return r.id === c.referral_id; });
