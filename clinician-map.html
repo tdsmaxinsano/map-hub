@@ -27353,37 +27353,49 @@
     showToast("➕ Logged " + added + " clinician" + (added === 1 ? "" : "s") + " as Pending", added ? "success" : "warning", 2200);
   }
 
-  // Ready-to-send outreach text for RingCentral:
-  //   "Hi Ankit, we have a new PTA referral: Norals, 123 Main St, North
-  //    Chicago, IL 60064. Are you available to take it?"
-  // Minimum patient detail by design — last name + address only (no
-  // first name / DOB / agency). No address → area + ZIP fallback.
+  // ── Referral outreach text (shared wording: map, Referral Board, planner) ──
+  // "Hi Alex, we have a new PTA referral: Smith, 123 Main St, Chicago,
+  //  Illinois 60601. Are you available to take it?"
+  // Minimum patient detail by design — last name + address only (no first
+  // name / DOB / agency). No emoji and no link, so it stays one plain SMS
+  // as far as possible; phones make the street address tappable themselves.
+  function outreachText(clinName, disc, patientName, address, zip) {
+    var raw = String(clinName || "").trim();
+    var first = raw.indexOf(",") !== -1 ? (raw.split(",")[1] || "").trim().split(/\s+/)[0] : raw.split(/\s+/)[0];
+    first = first ? first.charAt(0).toUpperCase() + first.slice(1).toLowerCase() : "there";
+    var pn = String(patientName || "").trim();
+    var last = pn.indexOf(",") !== -1 ? pn.split(",")[0].trim() : (pn.split(/\s+/).pop() || "");
+    last = last.toLowerCase().replace(/(^|[\s'-])([a-z])/g, function(m, a, b) { return a + b.toUpperCase(); });
+    var addr = String(address || "").trim()
+      .replace(/,\s*(United States( of America)?|USA|U\.S\.A\.?|US)\s*$/i, "")
+      .replace(/[\s,]+$/, "");
+    zip = String(zip || "").trim();
+    if (addr && zip && addr.indexOf(zip) === -1) addr += " " + zip;
+    if (!addr) addr = zip;
+    var who = [last, addr].filter(Boolean).join(", ");
+    return "Hi " + first + ", we have a new " + (disc || "therapy") + " referral" +
+      (who ? ": " + who : "") + ". Are you available to take it?";
+  }
+  function outreachCopy(text, toast) {
+    var done = function() { toast("📋 Text copied — paste it into RingCentral"); };
+    var fallback = function() {
+      var ta = document.createElement("textarea");
+      ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand("copy"); } catch (e) {}
+      ta.remove();
+      done();
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+    else fallback();
+  }
   function refSuggestCopy(i) {
     var data = _refSuggestData;
     var c = _refSuggestVisible[i];
     if (!data || !data.referral || !c) return;
     var ref = data.referral;
-    var raw = String(c.name || "").trim();
-    var first = raw.indexOf(",") !== -1 ? raw.split(",")[1].trim().split(/\s+/)[0] : raw.split(/\s+/)[0];
-    first = first ? first.charAt(0).toUpperCase() + first.slice(1).toLowerCase() : "there";
-    var pn = String(ref.patient_name || "").trim();
-    var last = pn.indexOf(",") !== -1 ? pn.split(",")[0].trim() : (pn.split(/\s+/).pop() || "");
-    last = last.toLowerCase().replace(/(^|[\s'-])([a-z])/g, function(m, a, b) { return a + b.toUpperCase(); });
-    var addr = String(ref.address || "").trim().replace(/[\s,]+$/, "");
-    if (addr && data.zip && addr.indexOf(String(data.zip)) === -1) addr += " " + data.zip;
-    if (!addr) {
-      var parts = String(ref.address || "").split(",");
-      var p0 = (parts[0] || "").trim();
-      var area = /\d/.test(p0) && parts.length > 1 ? parts[1].trim() : p0;
-      addr = [area, data.zip].filter(Boolean).join(" ");
-    }
-    var who = [last, addr].filter(Boolean).join(", ");
-    var text = "Hi " + first + ", we have a new " + (c.discipline || "therapy") + " referral" +
-      (who ? ": " + who : "") + ". Are you available to take it?";
-    var done = function() { showToast("📋 Text copied — paste it into RingCentral", "success", 2000); };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done, function() { refCopyFallback(text); done(); });
-    } else { refCopyFallback(text); done(); }
+    outreachCopy(outreachText(c.name, c.discipline, ref.patient_name, ref.address, data.zip),
+      function(m) { showToast(m, "success", 2000); });
   }
   function refCopyFallback(text) {
     var ta = document.createElement("textarea");
