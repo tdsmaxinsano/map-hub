@@ -130,6 +130,14 @@
     .ref-row.urgent-low  td:first-child { border-left: 3px solid var(--green); }
 
     .patient-name { font-weight: 600; color: var(--text); }
+    .strata-btn { margin: 4px 0; padding: 3px 9px; border: 1px solid #7dd3fc; background: #f0f9ff; color: #0369a1; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer; }
+    .strata-btn:hover { background: #e0f2fe; }
+    .medb-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; font-size: 10.5px; font-weight: 800; letter-spacing: .03em; vertical-align: 1px; }
+    .prog-toggle { display: flex; gap: 6px; }
+    .prog-toggle label { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; background: #fff; }
+    .prog-toggle input { display: none; }
+    .prog-toggle label:has(input:checked) { border-color: #2463eb; background: #eef4ff; color: #1d4ed8; }
+    .prog-toggle label.medb:has(input:checked) { border-color: #0284c7; background: #e0f2fe; color: #0369a1; }
     .patient-addr { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
     /* discipline tags */
@@ -578,6 +586,11 @@
     <select class="filter-select" id="filter-agency" onchange="applyFilters()">
       <option value="">All Agencies</option>
     </select>
+    <select class="filter-select" id="filter-program" onchange="applyFilters()">
+      <option value="">All Types</option>
+      <option value="home_health">🏠 Home health</option>
+      <option value="medb">🩺 Med B (Strata)</option>
+    </select>
     <select class="filter-select" id="filter-disc" onchange="applyFilters()">
       <option value="">All Disciplines</option>
       <option value="PT/PTA">PT / PTA</option>
@@ -660,6 +673,13 @@
         <input type="text" id="nr-address" placeholder="Full address with city, state, zip" oninput="onAddressInput()" autocomplete="off">
         <div class="addr-suggest" id="addr-suggest" style="display:none"></div>
       </div>
+      <div class="form-field full">
+        <label>Type</label>
+        <div class="prog-toggle">
+          <label><input type="radio" name="nr-program" id="nr-prog-hh" value="home_health" checked onchange="onNewRefProgram()"> 🏠 Home health (agency)</label>
+          <label class="medb"><input type="radio" name="nr-program" id="nr-prog-medb" value="medb" onchange="onNewRefProgram()"> 🩺 Med B (Strata)</label>
+        </div>
+      </div>
       <div class="form-field">
         <label>Agency</label>
         <div id="nr-agency-wrap">
@@ -672,6 +692,7 @@
         <label>Source</label>
         <select id="nr-source">
           <option value="TherapyBoss">TherapyBoss</option>
+          <option value="Strata">Strata</option>
           <option value="gchat">Group Chat</option>
           <option value="phone">Phone Call</option>
           <option value="email">Email</option>
@@ -839,10 +860,16 @@
     var { data } = await db.from("clinician_v2").select("id, name, discipline, active, lat, lng").order("name");
     allClinicians = data || [];
     try {
-      var ph = await db.from("clinician_profiles").select("clinician_id, photo_url").not("photo_url", "is", null);
+      var ph = await db.from("clinician_profiles").select("clinician_id, photo_url, emr_capabilities");
       var byId = {};
-      (ph.data || []).forEach(function(r) { if (r.photo_url) byId[r.clinician_id] = r.photo_url; });
-      allClinicians.forEach(function(c) { if (byId[c.id]) c.photo_url = byId[c.id]; });
+      (ph.data || []).forEach(function(r) { byId[r.clinician_id] = r; });
+      allClinicians.forEach(function(c) {
+        var pr = byId[c.id];
+        if (!pr) return;
+        if (pr.photo_url) c.photo_url = pr.photo_url;
+        c.emr_capabilities = pr.emr_capabilities;
+        c._hasProfile = true;
+      });
     } catch (e) { /* photos are decoration — never block the board */ }
   }
 
@@ -865,11 +892,13 @@
     var status = document.getElementById("filter-status").value;
     var agency = document.getElementById("filter-agency").value;
     var disc   = document.getElementById("filter-disc").value;
+    var prog   = (document.getElementById("filter-program") || {}).value || "";
 
     var filtered = allReferrals.filter(function(r) {
       if (status && r.status !== status) return false;
       if (agency && r.agency !== agency) return false;
       if (disc && !(r.disciplines || []).includes(disc)) return false;
+      if (prog && refProgram(r) !== prog) return false;
       if (search) {
         var hay = ((r.patient_name || "") + " " + (r.address || "")).toLowerCase();
         if (!hay.includes(search)) return false;
@@ -954,7 +983,8 @@
       var ageCls = ageClass(days, ref.status);
       var ageHtml = "<span class='age-chip " + ageCls + "'>" + ageLabel(days) + "</span>";
 
-      tr.innerHTML = "<td><div class='patient-name'>" + esc(ref.patient_name) + "</div>" +
+      tr.innerHTML = "<td><div class='patient-name'>" + esc(ref.patient_name) +
+        (refProgram(ref) === "medb" ? "<span class='medb-badge' title='Medicare Part B — billed through Strata'>🩺 MED B</span>" : "") + "</div>" +
         (ref.address ? "<div class='patient-addr'>" + esc(ref.address) + "</div>" : "") +
         (ref.flags ? "<div style='font-size:11px;color:#8b5cf6;margin-top:2px;'>⚑ " + esc(ref.flags) + "</div>" : "") +
         "</td>" +
@@ -1039,6 +1069,7 @@
         "</div>" +
         (liveWarns.length ? "<div class='contact-warn-badges' style='display:flex;flex-wrap:wrap;gap:4px;margin:4px 0'>" +
           liveWarns.map(function(w) { return "<span class='audit-badge " + w.cls + "'>" + esc(w.label) + "</span>"; }).join("") + "</div>" : "") +
+        (strataNeeded(ref, contactDirMatch(c.clinician_name), c.discipline) ? strataButtonHtml(contactDirMatch(c.clinician_name)) : "") +
         badgesHtml +
         "<select class='ref-status-select' onchange='updateContactResponse(\"" + c.id + "\",this.value,\"" + ref.id + "\")'>" +
           Object.keys(RESPONSE_LABELS).map(function(k) {
@@ -1080,6 +1111,10 @@
         "<h4>Dispatch: " + esc(ref.patient_name) + (ref.notes ? " — <span style='font-weight:400;color:var(--muted)'>" + esc(ref.notes) + "</span>" : "") + "</h4>" +
         "<div class='detail-actions'>" +
           (hasContacts ? "<button class='btn-audit' id='audit-btn-" + ref.id + "' onclick='auditReferralClinicians(\"" + ref.id + "\")'>🔍 Audit</button>" : "") +
+          "<select class='filter-select' title='Referral type' onchange='updateReferralProgram(\"" + ref.id + "\",this.value)' onclick='event.stopPropagation()'>" +
+            "<option value='home_health'" + (refProgram(ref) === "home_health" ? " selected" : "") + ">🏠 Home health</option>" +
+            "<option value='medb'" + (refProgram(ref) === "medb" ? " selected" : "") + ">🩺 Med B (Strata)</option>" +
+          "</select>" +
           "<select class='filter-select' onchange='updateReferralStatus(\"" + ref.id + "\",this.value)' onclick='event.stopPropagation()'>" +
             "<option value='open'" + (ref.status === "open" ? " selected" : "") + ">Open</option>" +
             "<option value='staffed'" + (ref.status === "staffed" ? " selected" : "") + ">Staffed</option>" +
@@ -1181,6 +1216,52 @@
   // inactive, or not among the suggestions for this area at all.
   var CONTACT_FAR_MILES = 15;
   // Profile photo for a contact card (initials when there's none).
+  // ── Med B (Strata) eligibility ──
+  // Any PTA / OTA can take a Med B visit; PT / OT / ST therapists need
+  // Strata, which lives on the map profile as clinician_profiles
+  // .emr_capabilities.strata (object, array or string — same aliases the
+  // map's normalizeProfileEmrCapabilities accepts).
+  var STRATA_ALIASES = ["strata", "emr_strata", "uses_strata", "can_use_strata"];
+  function clinHasStrata(clin) {
+    var v = clin && clin.emr_capabilities;
+    if (!v) return false;
+    if (typeof v === "string") v = v.split(/[;,|]/);
+    if (Array.isArray(v)) return v.some(function(x) { return String(x || "").replace(/\s+/g, "").toLowerCase() === "strata"; });
+    if (typeof v === "object") return STRATA_ALIASES.some(function(k) { return v[k] === true || v[k] === "true"; });
+    return false;
+  }
+  function strataNeeded(ref, clin, disc) {
+    if (refProgram(ref) !== "medb") return false;
+    var d = String((clin && clin.discipline) || disc || "").toUpperCase().trim();
+    if (!/^(PT|OT|ST|SLP)$/.test(d)) return false;   // assistants are always fine
+    return !clinHasStrata(clin);
+  }
+  function strataButtonHtml(clin) {
+    if (!clin) return "";
+    return "<button type='button' class='strata-btn' title='Confirm this therapist has Strata — updates their map profile' " +
+      "onclick='event.stopPropagation();markClinicianStrata(\"" + clin.id + "\")'>✓ Has Strata — update profile</button>";
+  }
+  async function markClinicianStrata(clinicianId) {
+    var clin = allClinicians.find(function(c) { return String(c.id) === String(clinicianId); });
+    if (!clin) return;
+    if (!confirm("Mark " + fmtClinName(clin.name) + " as Strata-eligible (Med B)?\n\nThis updates their profile on the map.")) return;
+    var cur = await db.from("clinician_profiles").select("emr_capabilities").eq("clinician_id", clinicianId).maybeSingle();
+    if (cur.error) { showToast("Couldn't read profile: " + cur.error.message); return; }
+    var v = cur.data ? cur.data.emr_capabilities : null;
+    var next;
+    if (Array.isArray(v)) next = v.concat(["Strata"]);
+    else if (typeof v === "string" && v.trim()) next = v + ", Strata";
+    else if (v && typeof v === "object") next = Object.assign({}, v, { strata: true });
+    else next = { strata: true, therapyBoss: true, axxess: false, kinnser: false };
+    var out = cur.data
+      ? await db.from("clinician_profiles").update({ emr_capabilities: next }).eq("clinician_id", clinicianId)
+      : await db.from("clinician_profiles").insert({ clinician_id: clinicianId, emr_capabilities: next });
+    if (out.error) { showToast("Couldn't update profile: " + out.error.message); return; }
+    clin.emr_capabilities = next;
+    applyFilters();
+    showToast("🩺 " + fmtClinName(clin.name) + " marked Strata-eligible");
+  }
+
   function contactAvatarHtml(name) {
     var clin = contactDirMatch(name);
     if (clin && clin.photo_url) {
@@ -1204,6 +1285,7 @@
     var out = [];
     if (!ref || !name) return out;
     var clin = contactDirMatch(name);
+    if (strataNeeded(ref, clin, disc)) out.push({ cls: "danger", label: "🩺 Med B: needs Strata eligibility" });
     var realDisc = clin ? String(clin.discipline || "").toUpperCase().trim() : "";
     var allowed = [];
     (ref.disciplines || []).forEach(function(d) { String(d).toUpperCase().split("/").forEach(function(x) { if (x.trim()) allowed.push(x.trim()); }); });
@@ -1522,6 +1604,36 @@
   }
 
   // ── New Referral Modal ──
+  // ── Program: 🏠 Home health (agency) vs 🩺 Med B (Strata) — migration 107 ──
+  var MEDB_AGENCY = "Dependable Care Staffing";
+  function refProgram(r) { return r && r.program === "medb" ? "medb" : "home_health"; }
+  function onNewRefProgram() {
+    var medb = document.getElementById("nr-prog-medb").checked;
+    var ag = document.getElementById("nr-agency-input");
+    var src = document.getElementById("nr-source");
+    if (medb) {
+      if (!ag.value.trim()) ag.value = MEDB_AGENCY;
+      if (src.value === "TherapyBoss") src.value = "Strata";
+    } else if (ag.value.trim() === MEDB_AGENCY) {
+      ag.value = "";
+    }
+  }
+  async function updateReferralProgram(refId, prog) {
+    var ref = allReferrals.find(function(r) { return r.id === refId; });
+    var prev = ref ? ref.program : null;
+    var out = await db.from("referrals").update({ program: prog }).eq("id", refId);
+    if (out.error) {
+      showToast(/program/i.test(out.error.message || "") ? "Run migration 107 first (referral type column)" : "Error: " + out.error.message);
+      if (ref) ref.program = prev;
+      expandedId = refId; applyFilters();
+      return;
+    }
+    if (ref) ref.program = prog;
+    expandedId = refId;
+    applyFilters();
+    showToast(prog === "medb" ? "🩺 Marked as Med B (Strata)" : "🏠 Marked as Home health");
+  }
+
   async function openNewReferral() {
     // Set today's date
     document.getElementById("nr-date").value = new Date().toISOString().slice(0,10);
@@ -1537,6 +1649,7 @@
     ["disc-pt","disc-ot","disc-st"].forEach(function(id) {
       document.getElementById(id).checked = false;
     });
+    document.getElementById("nr-prog-hh").checked = true;
     loadAgencyNames(); // preload in background
     document.getElementById("new-referral-modal").style.display = "flex";
     setTimeout(function() { document.getElementById("nr-patient").focus(); }, 100);
@@ -1795,7 +1908,9 @@
       } catch(e) { console.warn("Geocode failed", e); }
     }
 
-    var { data: ref, error } = await db.from("referrals").insert({
+    var program = document.getElementById("nr-prog-medb").checked ? "medb" : "home_health";
+    if (program === "medb" && !agency) agency = MEDB_AGENCY;
+    var newRow = {
       patient_name: patient,
       address: address,
       lat: lat, lng: lng,
@@ -1804,8 +1919,17 @@
       disciplines: disciplines,
       notes: notes || null,
       flags: flags || null,
-      referral_date: date || new Date().toISOString().slice(0,10)
-    }).select().single();
+      referral_date: date || new Date().toISOString().slice(0,10),
+      program: program
+    };
+    var { data: ref, error } = await db.from("referrals").insert(newRow).select().single();
+    if (error && /program/i.test(error.message || "")) {
+      // Migration 107 not applied yet — save without the type, say so.
+      delete newRow.program;
+      var retry = await db.from("referrals").insert(newRow).select().single();
+      ref = retry.data; error = retry.error;
+      if (!error) showToast("Saved — but run migration 107 to record Med B vs Home health");
+    }
 
     if (error) { errEl.textContent = "Error: " + error.message; return; }
 
@@ -2506,6 +2630,10 @@
       if (c.do_not_rehire)   flags += "<div class='suggest-flag danger'>🚫 Do-not-rehire</div>";
       if (c.zip_excluded)    flags += "<div class='suggest-flag danger'>⛔ Won't serve" + (refZip ? " " + esc(refZipLabel(refZip)) : " this area") + "</div>";
       if (c.agency_conflict) flags += "<div class='suggest-flag danger'>⛔ Restricted: " + esc(refAgencyName(refId)) + "</div>";
+      var sClin = allClinicians.find(function(x) { return String(x.id) === String(c.clinician_id); }) || null;
+      if (strataNeeded(ref, sClin, c.discipline)) {
+        flags += "<div class='suggest-flag warn'>🩺 Med B: needs Strata eligibility " + strataButtonHtml(sClin) + "</div>";
+      }
       var otherAg = (Array.isArray(c.restricted_agencies) ? c.restricted_agencies : []).filter(Boolean);
       var otherCl = (Array.isArray(c.restricted_clinicians) ? c.restricted_clinicians : []).filter(Boolean);
       if ((otherAg.length && !c.agency_conflict) || otherCl.length) {
@@ -2772,12 +2900,14 @@
     var status = document.getElementById("filter-status").value;
     var agency = document.getElementById("filter-agency").value;
     var disc   = document.getElementById("filter-disc").value;
+    var prog   = (document.getElementById("filter-program") || {}).value || "";
 
     var toPlot = allReferrals.filter(function(r) {
       if (!r.lat || !r.lng) return false;
       if (status && r.status !== status) return false;
       if (agency && r.agency !== agency) return false;
       if (disc && !(r.disciplines || []).includes(disc)) return false;
+      if (prog && refProgram(r) !== prog) return false;
       if (search) {
         var hay = ((r.patient_name || "") + " " + (r.address || "")).toLowerCase();
         if (!hay.includes(search)) return false;
