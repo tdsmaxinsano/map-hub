@@ -174,6 +174,9 @@
     }
     .contact-card-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
     .contact-name { font-weight: 600; font-size: 13px; }
+    .contact-head-right { display: flex; align-items: center; gap: 6px; }
+    .contact-avatar { width: 44px; height: 44px; border-radius: 50%; object-fit: cover; border: 2px solid #fff; box-shadow: 0 0 0 1px var(--border); background: #e8eef8; flex-shrink: 0; }
+    .contact-avatar.initials { display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 700; color: #1e3a8a; }
     .contact-disc { font-size: 11px; color: var(--muted); }
     .contact-response { font-size: 12px; margin-top: 4px; }
     .contact-notes { font-size: 11px; color: var(--muted); margin-top: 4px; font-style: italic; }
@@ -822,6 +825,12 @@
   async function loadCliniciansForSuggest() {
     var { data } = await db.from("clinician_v2").select("id, name, discipline, active, lat, lng").order("name");
     allClinicians = data || [];
+    try {
+      var ph = await db.from("clinician_profiles").select("clinician_id, photo_url").not("photo_url", "is", null);
+      var byId = {};
+      (ph.data || []).forEach(function(r) { if (r.photo_url) byId[r.clinician_id] = r.photo_url; });
+      allClinicians.forEach(function(c) { if (byId[c.id]) c.photo_url = byId[c.id]; });
+    } catch (e) { /* photos are decoration — never block the board */ }
   }
 
   function populateAgencyFilter() {
@@ -1010,7 +1019,8 @@
             "<div class='contact-disc'>" + esc(c.discipline) + "</div>" +
             starsHtml +
           "</div>" +
-          "<button class='btn-remove-contact' onclick='removeContact(event,\"" + c.id + "\",\"" + ref.id + "\")' title='Remove'>✕</button>" +
+          "<div class='contact-head-right'>" + contactAvatarHtml(c.clinician_name) +
+          "<button class='btn-remove-contact' onclick='removeContact(event,\"" + c.id + "\",\"" + ref.id + "\")' title='Remove'>✕</button></div>" +
         "</div>" +
         (liveWarns.length ? "<div class='contact-warn-badges' style='display:flex;flex-wrap:wrap;gap:4px;margin:4px 0'>" +
           liveWarns.map(function(w) { return "<span class='audit-badge " + w.cls + "'>" + esc(w.label) + "</span>"; }).join("") + "</div>" : "") +
@@ -1150,6 +1160,16 @@
   // wrong discipline, far from home, won't-serve / restricted / DNR /
   // inactive, or not among the suggestions for this area at all.
   var CONTACT_FAR_MILES = 15;
+  // Profile photo for a contact card (initials when there's none).
+  function contactAvatarHtml(name) {
+    var clin = contactDirMatch(name);
+    if (clin && clin.photo_url) {
+      return "<img class='contact-avatar' src='" + esc(clin.photo_url) + "' alt='' loading='lazy' onerror='this.style.visibility=\"hidden\"'>";
+    }
+    var parts = fmtClinName(name).split(/\s+/).filter(Boolean);
+    var ini = ((parts[0] || "").charAt(0) + (parts.length > 1 ? parts[parts.length - 1].charAt(0) : "")).toUpperCase();
+    return "<div class='contact-avatar initials'>" + esc(ini || "?") + "</div>";
+  }
   function contactDirMatch(name) {
     var key = suggestNameKey(name);
     return allClinicians.find(function(c) { return suggestNameKey(c.name) === key; }) || null;
