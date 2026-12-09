@@ -223,6 +223,19 @@
   .cr-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; margin-top: 14px; }
   .cr-report-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 5px 0; border-bottom: 1px dashed var(--border); }
   .cr-report-row:last-child { border-bottom: none; }
+  /* 🧭 Directions tool */
+  .dir-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); gap: 12px; align-items: start; }
+  @media (max-width: 760px) { .dir-grid { grid-template-columns: 1fr; } }
+  .dir-side { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: #f8fafc; }
+  .dir-side h4 { margin: 0 0 8px; font-size: 13px; color: var(--blue); }
+  .dir-side select, .dir-side input[type=text] { width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; font: inherit; font-size: 12.5px; margin-top: 6px; background: #fff; }
+  .dir-modes { display: flex; gap: 4px; flex-wrap: wrap; }
+  .dir-swap { align-self: center; }
+  .dir-pin { width: 24px; height: 24px; border-radius: 50%; color: #fff; font: 800 12px -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
+  #dir-card { position: absolute; left: 10px; top: 10px; z-index: 5; background: #fff; border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 6px 18px rgba(0,0,0,.18); padding: 10px 12px; max-width: 330px; font-size: 12.5px; }
+  #dir-card .dir-big { font-size: 17px; font-weight: 800; color: var(--blue); }
+  #dir-card .dir-row { margin: 3px 0; color: #334155; }
+  #dir-card .dir-acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   /* ➡ TB entry mode for staged changes (Zip + Memo fields in TB) */
   .pt-row { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 4px; font-size: 12.5px; background: #fff; }
   .pt-row .pt-zip { font-weight: 800; color: #1a5fb4; min-width: 64px; }
@@ -4739,6 +4752,7 @@ function renderMapLayerChips() {
   chips.push(`<button type="button" class="ml-chip${toolMode === "lens" ? " armed" : ""}" onclick="toggleTool('lens')">⭕ Lens</button>`);
   chips.push(`<button type="button" class="ml-chip" onclick="showTypicalReach()">🎯 Typical reach</button>`);
   chips.push(`<button type="button" class="ml-chip${tlActive ? " armed" : ""}" onclick="toggleTimeline()">🎞 Timeline</button>`);
+  chips.push(`<button type="button" class="ml-chip${dirRoute ? " on" : ""}" title="Drive distance + time between a referral (or any address) and a therapist (or any address), with a one-click Google Maps link" onclick="openDirections()">🧭 Directions</button>`);
   if (canEditPlan()) {
     chips.push(`<button type="button" class="ml-chip" title="Flag every site plotted more than 15 mi from its own ZIP (a wrong-town geocode) and re-pin them in one pass" onclick="verifySiteLocations()">🧭 Verify locations</button>`);
     if (!planTableMissing) {
@@ -5625,6 +5639,317 @@ async function toggleLiveReferrals() {
     (declared.size ? " · " + inCov + " inside this clinician's TB ZIPs (green ring)" : "") + ".");
 }
 
+// ── 🧭 Directions — referral / therapist / typed address → drive route ──
+// Replaces the "open Google Maps and type both addresses" routine. Each
+// side (A = from, B = to) can be an open referral, a therapist's home or
+// a typed address; Mapbox Directions (driving-traffic) gives the drive
+// miles + minutes and the route line, and a Google Maps link opens the
+// same trip for turn-by-turn. Nothing is stored. Clinician logins
+// (phiSafeView) never see the referral list and only see themselves.
+let dirState = null;      // { a:{mode,refId,clinId,text}, b:{…}, filterA, filterB }
+let dirClins = null;      // clinician list for the 👤 picker (loaded once)
+let dirRoute = null;      // { a, b, miles, mins, straight, geometry }
+let dirMarkers = [];
+let dirBusy = false;
+
+function dirNewSide(mode) { return { mode, refId: "", clinId: "", text: "" }; }
+
+async function dirLoadClins() {
+  if (dirClins) return dirClins;
+  if (phiSafeView) { dirClins = clinician ? [clinician] : []; return dirClins; }
+  const { data, error } = await db.from("clinician_v2")
+    .select("id, name, discipline, address, lat, lng, zip, active").order("name");
+  if (error) { showToast("Couldn't load therapists: " + error.message); return []; }
+  dirClins = (data || []).filter(c => c.active !== false || (clinician && String(c.id) === String(clinician.id)));
+  return dirClins;
+}
+// Open clinician first in the 👤 list, then everyone else A–Z.
+function dirClinsOrdered() {
+  const list = dirClins || [];
+  const openId = clinician ? String(clinician.id) : "";
+  const me = list.filter(c => String(c.id) === openId);
+  return me.concat(list.filter(c => String(c.id) !== openId));
+}
+
+async function openDirections() {
+  // Defaults follow the planner: 🅱 = the clinician whose territory is
+  // open. Switching to another clinician resets the picks.
+  const openId = clinician ? String(clinician.id) : "";
+  if (dirState && dirState.forClin !== openId) dirState = null;
+  if (!dirState) {
+    dirState = {
+      a: dirNewSide(phiSafeView ? "text" : "ref"),
+      b: dirNewSide("clin"),
+      filterA: "", filterB: "", forClin: openId
+    };
+    if (clinician) dirState.b.clinId = String(clinician.id);
+  }
+  dirEnsureOverlay();
+  dirRender();
+  const loads = [dirLoadClins()];
+  if (!phiSafeView && !liveRefs.length) loads.push(loadLiveReferrals());
+  await Promise.all(loads);
+  if (document.getElementById("dir-overlay")?.style.display !== "none") dirRender();
+}
+
+function dirEnsureOverlay() {
+  let ov = document.getElementById("dir-overlay");
+  if (!ov) {
+    ov = document.createElement("div");
+    ov.id = "dir-overlay";
+    ov.className = "cr-overlay";
+    ov.addEventListener("click", e => { if (e.target === ov) closeDirections(); });
+    document.body.appendChild(ov);
+  }
+  ov.style.display = "flex";
+  return ov;
+}
+function closeDirections() {
+  const ov = document.getElementById("dir-overlay");
+  if (ov) ov.style.display = "none";
+}
+
+function dirRefLabel(r) {
+  const zip = liveRefZip(r);
+  const discs = liveRefDiscs(r).join("/");
+  return (fmtName(r.patient_name) || "Referral") + " — " + (fmtAddr(r.address) || ("ZIP " + zip)) + (discs ? " · " + discs : "");
+}
+function dirClinLabel(c) {
+  return fmtName(c.name) + (c.discipline ? " (" + c.discipline + ")" : "") + (c.zip ? " · " + c.zip : "");
+}
+
+function dirSideHtml(key) {
+  const side = dirState[key];
+  const filt = key === "a" ? dirState.filterA : dirState.filterB;
+  const modes = [];
+  if (!phiSafeView) modes.push(["ref", "📋 Open referral"]);
+  modes.push(["clin", "👤 Therapist"]);
+  modes.push(["text", "✏️ Type address"]);
+  const modeBtns = modes.map(([m, lbl]) =>
+    `<button type="button" class="ml-chip${side.mode === m ? " on" : ""}" onclick="dirSetMode('${key}','${m}')">${lbl}</button>`).join("");
+  let body = "";
+  if (side.mode === "ref") {
+    body = `<input type="text" placeholder="Filter by name, address, ZIP…" value="${esc(filt)}" oninput="dirFilter('${key}', this.value)">
+      <select id="dir-${key}-sel" onchange="dirState['${key}'].refId = this.value">${dirRefOptions(side, filt)}</select>`;
+  } else if (side.mode === "clin") {
+    body = (phiSafeView ? "" : `<input type="text" placeholder="Filter therapists…" value="${esc(filt)}" oninput="dirFilter('${key}', this.value)">`) +
+      `<select id="dir-${key}-sel" onchange="dirState['${key}'].clinId = this.value">${dirClinOptions(side, filt)}</select>`;
+  } else {
+    body = `<input type="text" id="dir-${key}-text" placeholder="Street, city, ZIP" value="${esc(side.text)}" oninput="dirState['${key}'].text = this.value" onkeydown="if(event.key==='Enter')runDirections()">`;
+  }
+  return `<div class="dir-side"><h4>${key === "a" ? "🅰 From" : "🅱 To"}</h4><div class="dir-modes">${modeBtns}</div>${body}</div>`;
+}
+
+function dirRefOptions(side, filt) {
+  const q = String(filt || "").toLowerCase();
+  const rows = liveRefs.filter(r => !q || dirRefLabel(r).toLowerCase().includes(q) || liveRefZip(r).includes(q));
+  if (!rows.length) return `<option value="">${liveRefs.length ? "No matches" : "Loading open referrals…"}</option>`;
+  if (!rows.some(r => String(r.id) === side.refId)) side.refId = String(rows[0].id);
+  return rows.map(r => `<option value="${esc(r.id)}"${String(r.id) === side.refId ? " selected" : ""}>${esc(dirRefLabel(r))}</option>`).join("");
+}
+function dirClinOptions(side, filt) {
+  const list = dirClinsOrdered();
+  const q = String(filt || "").toLowerCase();
+  const rows = list.filter(c => !q || dirClinLabel(c).toLowerCase().includes(q));
+  if (!rows.length) return `<option value="">${dirClins ? "No matches" : "Loading therapists…"}</option>`;
+  if (!rows.some(c => String(c.id) === side.clinId)) side.clinId = String(rows[0].id);
+  const openId = clinician ? String(clinician.id) : "";
+  return rows.map(c => `<option value="${esc(c.id)}"${String(c.id) === side.clinId ? " selected" : ""}>${String(c.id) === openId ? "★ " : ""}${esc(dirClinLabel(c))}</option>`).join("");
+}
+
+function dirRender() {
+  const ov = document.getElementById("dir-overlay");
+  if (!ov || !dirState) return;
+  ov.innerHTML = `<div class="cr-box" style="width:820px">
+    <div class="cr-title">🧭 Directions <span style="font-size:12px;font-weight:600;color:var(--muted)">drive distance + time, then open it in Google Maps</span><button type="button" class="cr-x" onclick="closeDirections()">✕</button></div>
+    <div class="dir-grid">
+      ${dirSideHtml("a")}
+      <button type="button" class="mv-btn dir-swap" title="Swap From and To" onclick="dirSwap()">⇄</button>
+      ${dirSideHtml("b")}
+    </div>
+    <div id="dir-msg" style="font-size:12.5px;margin-top:10px;color:var(--muted)"></div>
+    <div class="cr-actions">
+      ${dirRoute ? `<button type="button" class="mv-btn" onclick="clearDirections()">✕ Clear route</button>` : ""}
+      <button type="button" class="mv-btn" onclick="closeDirections()">Close</button>
+      <button type="button" class="mv-btn primary" id="dir-go" onclick="runDirections()"${dirBusy ? " disabled" : ""}>🚗 Get directions</button>
+    </div>
+  </div>`;
+}
+
+function dirSetMode(key, mode) { dirState[key].mode = mode; dirRender(); }
+function dirFilter(key, val) {
+  if (key === "a") dirState.filterA = val; else dirState.filterB = val;
+  const sel = document.getElementById("dir-" + key + "-sel");
+  if (!sel) return;
+  const side = dirState[key];
+  sel.innerHTML = side.mode === "ref" ? dirRefOptions(side, val) : dirClinOptions(side, val);
+}
+function dirSwap() {
+  const t = dirState.a; dirState.a = dirState.b; dirState.b = t;
+  const f = dirState.filterA; dirState.filterA = dirState.filterB; dirState.filterB = f;
+  dirRender();
+}
+
+// Free-text address → {lat,lng}. A 5-digit ZIP in the text anchors the
+// geocode to that ZIP (same guard the site re-pin uses).
+async function dirGeocodeText(text) {
+  const zip = (String(text).match(/\b(\d{5})(?:-\d{4})?\b(?!.*\b\d{5}\b)/) || [])[1] || "";
+  if (zip) return zipAnchoredGeocode(text, zip);
+  try {
+    const res = await fetch("https://api.mapbox.com/geocoding/v5/mapbox.places/" + encodeURIComponent(text) +
+      ".json?access_token=" + encodeURIComponent(mapboxgl.accessToken) + "&limit=1&country=US&proximity=-87.6298,41.8781");
+    const data = await res.json();
+    const f = data && data.features && data.features[0];
+    return (f && f.center && f.center.length >= 2) ? { lat: f.center[1], lng: f.center[0], approx: false } : null;
+  } catch (e) { return null; }
+}
+
+// Side → { lat, lng, label, addr } or { err }.
+async function dirResolve(key) {
+  const side = dirState[key];
+  if (side.mode === "ref") {
+    const r = liveRefs.find(x => String(x.id) === side.refId);
+    if (!r) return { err: "Pick a referral" };
+    const lat = toNum(r.lat), lng = toNum(r.lng);
+    if (lat == null || lng == null) return { err: "That referral has no map location" };
+    return { lat, lng, addr: fmtAddr(r.address) || "", label: (fmtName(r.patient_name) || "Referral") + " (ZIP " + liveRefZip(r) + ")", kind: "ref" };
+  }
+  if (side.mode === "clin") {
+    const c = (dirClins || []).find(x => String(x.id) === side.clinId);
+    if (!c) return { err: "Pick a therapist" };
+    let lat = toNum(c.lat), lng = toNum(c.lng);
+    if (lat == null || lng == null) {
+      if (!c.address) return { err: fmtName(c.name) + " has no home address on file" };
+      const g = await dirGeocodeText(c.address);
+      if (!g) return { err: "Couldn't locate " + fmtName(c.name) + "'s address" };
+      lat = g.lat; lng = g.lng;
+    }
+    return { lat, lng, addr: fmtAddr(c.address) || "", label: fmtName(c.name) + (c.discipline ? " (" + c.discipline + ")" : ""), kind: "clin" };
+  }
+  const text = String(side.text || "").trim();
+  if (!text) return { err: "Type an address" };
+  const g = await dirGeocodeText(text);
+  if (!g) return { err: "Couldn't find \"" + text + "\"" };
+  return { lat: g.lat, lng: g.lng, addr: text, label: text + (g.approx ? " (approx. — ZIP center)" : ""), kind: "text" };
+}
+
+async function runDirections() {
+  if (dirBusy || !dirState) return;
+  const msg = document.getElementById("dir-msg");
+  const say = (t, bad) => { if (msg) { msg.textContent = t; msg.style.color = bad ? "#b91c1c" : "var(--muted)"; } };
+  dirBusy = true;
+  const go = document.getElementById("dir-go");
+  if (go) go.disabled = true;
+  say("Finding the route…");
+  try {
+    const [a, b] = await Promise.all([dirResolve("a"), dirResolve("b")]);
+    if (a.err || b.err) { say("🅰 " + (a.err || "ok") + " · 🅱 " + (b.err || "ok"), true); return; }
+    const url = "https://api.mapbox.com/directions/v5/mapbox/driving-traffic/" +
+      a.lng + "," + a.lat + ";" + b.lng + "," + b.lat +
+      "?geometries=geojson&overview=full&access_token=" + encodeURIComponent(mapboxgl.accessToken);
+    let data = null;
+    try { data = await (await fetch(url)).json(); } catch (e) { data = null; }
+    const rt = data && data.routes && data.routes[0];
+    if (!rt) { say("No drive route found" + (data && data.message ? " — " + data.message : "") + ".", true); return; }
+    dirRoute = {
+      a, b,
+      miles: rt.distance / 1609.344,
+      mins: Math.round(rt.duration / 60),
+      straight: haversineMiles(a.lat, a.lng, b.lat, b.lng),
+      geometry: rt.geometry
+    };
+    closeDirections();
+    dirDrawRoute(true);
+    renderMapLayerChips();
+    const wrap = document.getElementById("tp-map-wrap");
+    if (wrap) wrap.scrollIntoView({ behavior: "smooth", block: "center" });
+  } finally {
+    dirBusy = false;
+    const g2 = document.getElementById("dir-go");
+    if (g2) g2.disabled = false;
+  }
+}
+
+function dirFmtMins(m) {
+  if (m < 60) return m + " min";
+  return Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0") + " min";
+}
+function dirPlace(p) { return p.addr || (p.lat.toFixed(6) + "," + p.lng.toFixed(6)); }
+function dirGoogleUrl() {
+  if (!dirRoute) return "";
+  return "https://www.google.com/maps/dir/?api=1&travelmode=driving&origin=" + encodeURIComponent(dirPlace(dirRoute.a)) +
+    "&destination=" + encodeURIComponent(dirPlace(dirRoute.b));
+}
+function dirSummaryText() {
+  if (!dirRoute) return "";
+  return dirRoute.a.label + " → " + dirRoute.b.label + ": " + dirRoute.miles.toFixed(1) + " mi, ~" +
+    dirFmtMins(dirRoute.mins) + " drive (" + dirRoute.straight.toFixed(1) + " mi straight line)";
+}
+async function copyDirections() {
+  try { await navigator.clipboard.writeText(dirSummaryText()); showToast("📋 Copied"); }
+  catch (e) { showToast("Couldn't copy — select the text instead"); }
+}
+
+function dirRemoveFromMap() {
+  dirMarkers.forEach(m => { try { m.remove(); } catch (e) {} });
+  dirMarkers = [];
+  if (tpMap) {
+    ["tp-route-line", "tp-route-casing"].forEach(id => { try { if (tpMap.getLayer(id)) tpMap.removeLayer(id); } catch (e) {} });
+    try { if (tpMap.getSource("tp-route")) tpMap.removeSource("tp-route"); } catch (e) {}
+  }
+  const card = document.getElementById("dir-card");
+  if (card) card.remove();
+}
+
+function dirDrawRoute(fit) {
+  dirRemoveFromMap();
+  if (!dirRoute || !tpMap) return;
+  if (!tpMap.isStyleLoaded()) { tpMap.once("idle", () => dirDrawRoute(fit)); return; }
+  tpMap.addSource("tp-route", { type: "geojson", data: { type: "Feature", properties: {}, geometry: dirRoute.geometry } });
+  tpMap.addLayer({ id: "tp-route-casing", type: "line", source: "tp-route",
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 9 } });
+  tpMap.addLayer({ id: "tp-route-line", type: "line", source: "tp-route",
+    layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#2463eb", "line-width": 5 } });
+  [["A", dirRoute.a, "#d97706"], ["B", dirRoute.b, "#0b1f44"]].forEach(([t, p, col]) => {
+    const el = document.createElement("div");
+    el.className = "dir-pin";
+    el.style.background = col;
+    el.textContent = t;
+    el.title = p.label;
+    dirMarkers.push(new mapboxgl.Marker({ element: el }).setLngLat([p.lng, p.lat]).addTo(tpMap));
+  });
+  if (fit) {
+    const bounds = new mapboxgl.LngLatBounds();
+    (dirRoute.geometry.coordinates || []).forEach(c => bounds.extend(c));
+    bounds.extend([dirRoute.a.lng, dirRoute.a.lat]);
+    bounds.extend([dirRoute.b.lng, dirRoute.b.lat]);
+    tpMap.fitBounds(bounds, { padding: { top: 60, bottom: 40, left: 350, right: 60 }, maxZoom: 14, duration: 600 });
+  }
+  const wrap = document.getElementById("tp-map-wrap");
+  if (wrap) {
+    const card = document.createElement("div");
+    card.id = "dir-card";
+    card.innerHTML = `<div class="dir-big">🚗 ${dirRoute.miles.toFixed(1)} mi · ~${esc(dirFmtMins(dirRoute.mins))}</div>
+      <div class="dir-row" style="color:var(--muted)">${dirRoute.straight.toFixed(1)} mi straight line · current traffic</div>
+      <div class="dir-row"><b style="color:#d97706">🅰</b> ${esc(dirRoute.a.label)}</div>
+      <div class="dir-row"><b style="color:#0b1f44">🅱</b> ${esc(dirRoute.b.label)}</div>
+      <div class="dir-acts">
+        <a class="mv-btn primary" style="text-decoration:none" href="${esc(dirGoogleUrl())}" target="_blank" rel="noopener">🌐 Google Maps</a>
+        <button type="button" class="mv-btn" onclick="copyDirections()">📋 Copy</button>
+        <button type="button" class="mv-btn" onclick="openDirections()">✏️ Edit</button>
+        <button type="button" class="mv-btn" onclick="clearDirections()">✕</button>
+      </div>`;
+    wrap.appendChild(card);
+  }
+}
+
+function clearDirections() {
+  dirRoute = null;
+  dirRemoveFromMap();
+  closeDirections();
+  renderMapLayerChips();
+}
+
 function toggleMapLayer(key) {
   mapLayers[key] = !mapLayers[key];
   applyMapLayerVisibility();
@@ -5874,7 +6199,7 @@ function initTerritoryMap() {
     zoom: 9
   });
   tpMap.addControl(new mapboxgl.NavigationControl(), "top-right");
-  tpMap.once("idle", () => { if (liveRefOn) drawLiveReferrals(); });
+  tpMap.once("idle", () => { if (liveRefOn) drawLiveReferrals(); if (dirRoute) dirDrawRoute(false); });
 
   tpMap.on("load", async () => {
     const bounds = new mapboxgl.LngLatBounds();
