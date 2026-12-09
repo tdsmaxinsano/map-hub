@@ -904,7 +904,7 @@ async function launchApp(user) {
   }
 
   const cid = new URLSearchParams(PAGE_INITIAL_SEARCH || window.location.search).get("clinician");
-  if (cid) openWorkspace(cid);
+  if (cid) openWorkspace(cid).then(dirAutoFromUrl);
   else openPicker();
 }
 
@@ -6013,6 +6013,25 @@ function dirCopyText() {
   const pair = dirTextPair();
   if (!pair) return;
   outreachCopy(outreachText(pair.clin.name, pair.clin.discipline, pair.ref.patient_name, pair.ref.address, liveRefZip(pair.ref)), showToast);
+}
+
+// Deep link from the Referral Board (🗺 Open in Territory Finder):
+// ?clinician=<id>&ref=<referral id> → route from their home to that patient.
+async function dirAutoFromUrl() {
+  const refId = new URLSearchParams(PAGE_INITIAL_SEARCH || window.location.search).get("ref");
+  if (!refId || phiSafeView || !clinician) return;
+  await openDirections();
+  if (!liveRefs.some(r => String(r.id) === String(refId))) {
+    closeDirections();
+    showToast("That referral isn't open (or has no map location) — no route drawn");
+    return;
+  }
+  dirState.a = dirNewSide("clin");
+  dirState.a.clinId = String(clinician.id);
+  dirState.b = dirNewSide("ref");
+  dirState.b.refId = String(refId);
+  dirRender();
+  await runDirections();
 }
 
 function clearDirections() {
