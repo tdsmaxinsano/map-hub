@@ -820,7 +820,7 @@
   }
 
   async function loadCliniciansForSuggest() {
-    var { data } = await db.from("clinician_v2").select("id, name, discipline").order("name");
+    var { data } = await db.from("clinician_v2").select("id, name, discipline, active, lat, lng").order("name");
     allClinicians = data || [];
   }
 
@@ -990,11 +990,12 @@
       var auditCache = (window._auditCache || {})[c.id];
       var starsHtml = auditCache ? renderStars(auditCache.rating) : "";
       var badgesHtml = "";
+      var liveWarns = contactWarnings(ref, c.clinician_name, c.discipline);
       if (auditCache) {
         if (!auditCache.found) {
           badgesHtml = "<div class='contact-audit-badges'><span class='audit-badge muted'>? Not found in DB</span></div>";
         } else if (!auditCache.issues || !auditCache.issues.length) {
-          badgesHtml = "<div class='contact-audit-badges'><span class='audit-badge clear'>✓ Clear</span></div>";
+          badgesHtml = liveWarns.length ? "" : "<div class='contact-audit-badges'><span class='audit-badge clear'>✓ Clear</span></div>";
         } else {
           badgesHtml = "<div class='contact-audit-badges'>" +
             auditCache.issues.map(function(issue) {
@@ -1011,6 +1012,8 @@
           "</div>" +
           "<button class='btn-remove-contact' onclick='removeContact(event,\"" + c.id + "\",\"" + ref.id + "\")' title='Remove'>✕</button>" +
         "</div>" +
+        (liveWarns.length ? "<div class='contact-warn-badges' style='display:flex;flex-wrap:wrap;gap:4px;margin:4px 0'>" +
+          liveWarns.map(function(w) { return "<span class='audit-badge " + w.cls + "'>" + esc(w.label) + "</span>"; }).join("") + "</div>" : "") +
         badgesHtml +
         "<select class='ref-status-select' onchange='updateContactResponse(\"" + c.id + "\",this.value,\"" + ref.id + "\")'>" +
           Object.keys(RESPONSE_LABELS).map(function(k) {
@@ -1035,6 +1038,11 @@
     var discOptHtml = discOptions.map(function(d) {
       return "<option value='" + d + "'>" + d + "</option>";
     }).join("");
+    var otherDiscs = ["PT","PTA","OT","OTA","ST"].filter(function(d) { return discOptions.indexOf(d) === -1; });
+    if (otherDiscs.length) {
+      discOptHtml += "<optgroup label='Other (not on this referral)'>" +
+        otherDiscs.map(function(d) { return "<option value='" + d + "'>" + d + "</option>"; }).join("") + "</optgroup>";
+    }
 
     var hasContacts = contacts.length > 0;
     return "<div class='detail-inner'>" +
@@ -1131,6 +1139,67 @@
     var suggest = document.getElementById("cf-suggest-" + refId);
     if (input) input.value = name;
     if (suggest) suggest.style.display = "none";
+    var clin = contactDirMatch(name);
+    var sel = document.getElementById("cf-disc-" + refId);
+    var d = clin ? String(clin.discipline || "").toUpperCase().trim() : "";
+    if (sel && d && Array.prototype.some.call(sel.options, function(o) { return o.value === d; })) sel.value = d;
+  }
+
+  // ── Soft warnings for a clinician on a referral ──
+  // Anyone can be added; these only flag what staff should double-check:
+  // wrong discipline, far from home, won't-serve / restricted / DNR /
+  // inactive, or not among the suggestions for this area at all.
+  var CONTACT_FAR_MILES = 15;
+  function contactDirMatch(name) {
+    var key = suggestNameKey(name);
+    return allClinicians.find(function(c) { return suggestNameKey(c.name) === key; }) || null;
+  }
+  function contactMilesBetween(lat1, lng1, lat2, lng2) {
+    var R = 3958.8, toRad = function(d) { return d * Math.PI / 180; };
+    var dLat = toRad(lat2 - lat1), dLng = toRad(lng2 - lng1);
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * R * Math.asin(Math.sqrt(a));
+  }
+  function contactWarnings(ref, name, disc) {
+    var out = [];
+    if (!ref || !name) return out;
+    var clin = contactDirMatch(name);
+    var realDisc = clin ? String(clin.discipline || "").toUpperCase().trim() : "";
+    var allowed = [];
+    (ref.disciplines || []).forEach(function(d) { String(d).toUpperCase().split("/").forEach(function(x) { if (x.trim()) allowed.push(x.trim()); }); });
+    var loggedDisc = String(disc || "").toUpperCase().trim();
+    if (allowed.length) {
+      var checkDisc = realDisc || loggedDisc;
+      if (checkDisc && allowed.indexOf(checkDisc) === -1) {
+        out.push({ cls: "danger", label: "⚠️ Wrong discipline: " + checkDisc + " (referral needs " + (ref.disciplines || []).join(", ") + ")" });
+      }
+    }
+    if (realDisc && loggedDisc && realDisc !== loggedDisc) {
+      out.push({ cls: "warning", label: "⚠️ Logged as " + loggedDisc + " — directory says " + realDisc });
+    }
+    if (!clin) {
+      out.push({ cls: "muted", label: "? Not in the clinician directory" });
+    } else {
+      if (clin.active === false) out.push({ cls: "warning", label: "⚠️ Inactive" });
+      var la = Number(ref.lat), lo = Number(ref.lng), cla = Number(clin.lat), clo = Number(clin.lng);
+      if (ref.lat != null && clin.lat != null && isFinite(la) && isFinite(lo) && isFinite(cla) && isFinite(clo)) {
+        var mi = contactMilesBetween(cla, clo, la, lo);
+        if (mi > CONTACT_FAR_MILES) out.push({ cls: "warning", label: "📏 " + mi.toFixed(1) + " mi from home — may be too far" });
+      }
+    }
+    var st = suggestState[ref.id];
+    if (st && st.status === "done" && st.candidates) {
+      var key = suggestNameKey(name);
+      var cand = st.candidates.find(function(c) { return suggestNameKey(c.name) === key; });
+      if (!cand) {
+        out.push({ cls: "warning", label: "📍 Not suggested for this area (no ZIP coverage or nearby visits)" });
+      } else {
+        if (cand.do_not_rehire) out.push({ cls: "danger", label: "🚫 Do-not-rehire" });
+        if (cand.zip_excluded) out.push({ cls: "danger", label: "⛔ Won't serve this ZIP" });
+        if (cand.agency_conflict) out.push({ cls: "danger", label: "⛔ Restricted from this agency" });
+      }
+    }
+    return out;
   }
 
   // ── Add contact ──
@@ -1141,19 +1210,14 @@
     var notes = (document.getElementById("cf-notes-" + refId).value || "").trim();
     if (!name) { showToast("Enter a clinician name"); return; }
 
-    // Manual-add guard: if the typed name matches a suggestion candidate
-    // who is restricted from this agency (or DNR), refuse — same rule as
-    // the tray's ✓, so the form isn't a bypass.
-    var stA = suggestState[refId];
-    if (stA && stA.candidates) {
-      var nameKey = suggestNameKey(name);
-      var blockedMatch = stA.candidates.find(function(c) {
-        return suggestNameKey(c.name) === nameKey && suggestBlocked(c);
-      });
-      if (blockedMatch) {
-        showToast("⛔ " + fmtClinName(blockedMatch.name) + " is " + suggestBlockedLabel(refId, blockedMatch) + " — request a lift (🔓) in the suggestions tray first");
-        return;
-      }
+    // Manual add is the override path: anyone can be added, but every
+    // concern (wrong discipline, distance, won't-serve / restricted / DNR,
+    // inactive, not suggested here) is shown first and stays on the card.
+    var refW = allReferrals.find(function(r) { return r.id === refId; });
+    var warns = contactWarnings(refW, name, disc);
+    if (warns.length && !confirm("Heads up before adding " + fmtClinName(name) + ":\n\n• " +
+        warns.map(function(w) { return w.label; }).join("\n• ") + "\n\nAdd anyway?")) {
+      return;
     }
 
     var { data, error } = await db.from("referral_contacts").insert({
@@ -1310,6 +1374,7 @@
         if (!result || !result.found) {
           badgesDiv.innerHTML = "<span class='audit-badge muted'>? Not in directory</span>";
         } else if (!result.issues.length) {
+          if (card.querySelector(".contact-warn-badges")) return;
           badgesDiv.innerHTML = "<span class='audit-badge clear'>✓ Clear</span>";
         } else {
           badgesDiv.innerHTML = result.issues.map(function(issue) {
