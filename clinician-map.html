@@ -27369,7 +27369,9 @@
     var pn = String(ref.patient_name || "").trim();
     var last = pn.indexOf(",") !== -1 ? pn.split(",")[0].trim() : (pn.split(/\s+/).pop() || "");
     last = last.toLowerCase().replace(/(^|[\s'-])([a-z])/g, function(m, a, b) { return a + b.toUpperCase(); });
-    var addr = String(ref.address || "").trim().replace(/[\s,]+$/, "");
+    var addr = String(ref.address || "").trim()
+      .replace(/,\s*(United States( of America)?|USA|U\.S\.A\.?|US)\s*$/i, "")
+      .replace(/[\s,]+$/, "");
     if (addr && data.zip && addr.indexOf(String(data.zip)) === -1) addr += " " + data.zip;
     if (!addr) {
       var parts = String(ref.address || "").split(",");
