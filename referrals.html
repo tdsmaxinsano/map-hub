@@ -856,13 +856,33 @@
     applyFilters();
   }
 
+  // Supabase caps a select at 1000 rows, and an unordered select returns
+  // a different 1000 each time — that's what made profile photos (and the
+  // Strata flag) come and go between loads. Page through everything with a
+  // stable order.
+  async function fetchAllPaged(makeQuery) {
+    var out = [], size = 1000;
+    for (var from = 0; from < 50000; from += size) {
+      var res = await makeQuery().range(from, from + size - 1);
+      if (res.error) throw res.error;
+      var rows = res.data || [];
+      out = out.concat(rows);
+      if (rows.length < size) break;
+    }
+    return out;
+  }
   async function loadCliniciansForSuggest() {
-    var { data } = await db.from("clinician_v2").select("id, name, discipline, active, lat, lng").order("name");
-    allClinicians = data || [];
     try {
-      var ph = await db.from("clinician_profiles").select("clinician_id, photo_url, emr_capabilities");
+      allClinicians = await fetchAllPaged(function() {
+        return db.from("clinician_v2").select("id, name, discipline, active, lat, lng").order("name").order("id");
+      });
+    } catch (e) { allClinicians = []; showToast("Clinician directory didn't load: " + (e.message || e)); return; }
+    try {
+      var phRows = await fetchAllPaged(function() {
+        return db.from("clinician_profiles").select("clinician_id, photo_url, emr_capabilities").order("clinician_id");
+      });
       var byId = {};
-      (ph.data || []).forEach(function(r) { byId[r.clinician_id] = r; });
+      phRows.forEach(function(r) { byId[r.clinician_id] = r; });
       allClinicians.forEach(function(c) {
         var pr = byId[c.id];
         if (!pr) return;
@@ -870,7 +890,7 @@
         c.emr_capabilities = pr.emr_capabilities;
         c._hasProfile = true;
       });
-    } catch (e) { /* photos are decoration — never block the board */ }
+    } catch (e) { console.warn("Profile photos / Strata didn't load", e); /* never block the board */ }
   }
 
   function populateAgencyFilter() {
@@ -1276,7 +1296,12 @@
   }
   function contactDirMatch(name) {
     var key = suggestNameKey(name);
-    return allClinicians.find(function(c) { return suggestNameKey(c.name) === key; }) || null;
+    var hits = allClinicians.filter(function(c) { return suggestNameKey(c.name) === key; });
+    if (hits.length < 2) return hits[0] || null;
+    hits.sort(function(a, b) {
+      return ((b.active !== false) - (a.active !== false)) || ((b.photo_url ? 1 : 0) - (a.photo_url ? 1 : 0));
+    });
+    return hits[0];
   }
   function contactMilesBetween(lat1, lng1, lat2, lng2) {
     var R = 3958.8, toRad = function(d) { return d * Math.PI / 180; };
