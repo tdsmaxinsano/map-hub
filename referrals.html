@@ -130,6 +130,8 @@
     .ref-row.urgent-low  td:first-child { border-left: 3px solid var(--green); }
 
     .patient-name { font-weight: 600; color: var(--text); }
+    .strata-btn { margin: 4px 0; padding: 3px 9px; border: 1px solid #7dd3fc; background: #f0f9ff; color: #0369a1; border-radius: 6px; font-size: 11px; font-weight: 700; cursor: pointer; }
+    .strata-btn:hover { background: #e0f2fe; }
     .medb-badge { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: #e0f2fe; color: #0369a1; border: 1px solid #7dd3fc; font-size: 10.5px; font-weight: 800; letter-spacing: .03em; vertical-align: 1px; }
     .prog-toggle { display: flex; gap: 6px; }
     .prog-toggle label { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; background: #fff; }
@@ -858,10 +860,16 @@
     var { data } = await db.from("clinician_v2").select("id, name, discipline, active, lat, lng").order("name");
     allClinicians = data || [];
     try {
-      var ph = await db.from("clinician_profiles").select("clinician_id, photo_url").not("photo_url", "is", null);
+      var ph = await db.from("clinician_profiles").select("clinician_id, photo_url, emr_capabilities");
       var byId = {};
-      (ph.data || []).forEach(function(r) { if (r.photo_url) byId[r.clinician_id] = r.photo_url; });
-      allClinicians.forEach(function(c) { if (byId[c.id]) c.photo_url = byId[c.id]; });
+      (ph.data || []).forEach(function(r) { byId[r.clinician_id] = r; });
+      allClinicians.forEach(function(c) {
+        var pr = byId[c.id];
+        if (!pr) return;
+        if (pr.photo_url) c.photo_url = pr.photo_url;
+        c.emr_capabilities = pr.emr_capabilities;
+        c._hasProfile = true;
+      });
     } catch (e) { /* photos are decoration — never block the board */ }
   }
 
@@ -1061,6 +1069,7 @@
         "</div>" +
         (liveWarns.length ? "<div class='contact-warn-badges' style='display:flex;flex-wrap:wrap;gap:4px;margin:4px 0'>" +
           liveWarns.map(function(w) { return "<span class='audit-badge " + w.cls + "'>" + esc(w.label) + "</span>"; }).join("") + "</div>" : "") +
+        (strataNeeded(ref, contactDirMatch(c.clinician_name), c.discipline) ? strataButtonHtml(contactDirMatch(c.clinician_name)) : "") +
         badgesHtml +
         "<select class='ref-status-select' onchange='updateContactResponse(\"" + c.id + "\",this.value,\"" + ref.id + "\")'>" +
           Object.keys(RESPONSE_LABELS).map(function(k) {
@@ -1207,6 +1216,52 @@
   // inactive, or not among the suggestions for this area at all.
   var CONTACT_FAR_MILES = 15;
   // Profile photo for a contact card (initials when there's none).
+  // ── Med B (Strata) eligibility ──
+  // Any PTA / OTA can take a Med B visit; PT / OT / ST therapists need
+  // Strata, which lives on the map profile as clinician_profiles
+  // .emr_capabilities.strata (object, array or string — same aliases the
+  // map's normalizeProfileEmrCapabilities accepts).
+  var STRATA_ALIASES = ["strata", "emr_strata", "uses_strata", "can_use_strata"];
+  function clinHasStrata(clin) {
+    var v = clin && clin.emr_capabilities;
+    if (!v) return false;
+    if (typeof v === "string") v = v.split(/[;,|]/);
+    if (Array.isArray(v)) return v.some(function(x) { return String(x || "").replace(/\s+/g, "").toLowerCase() === "strata"; });
+    if (typeof v === "object") return STRATA_ALIASES.some(function(k) { return v[k] === true || v[k] === "true"; });
+    return false;
+  }
+  function strataNeeded(ref, clin, disc) {
+    if (refProgram(ref) !== "medb") return false;
+    var d = String((clin && clin.discipline) || disc || "").toUpperCase().trim();
+    if (!/^(PT|OT|ST|SLP)$/.test(d)) return false;   // assistants are always fine
+    return !clinHasStrata(clin);
+  }
+  function strataButtonHtml(clin) {
+    if (!clin) return "";
+    return "<button type='button' class='strata-btn' title='Confirm this therapist has Strata — updates their map profile' " +
+      "onclick='event.stopPropagation();markClinicianStrata(\"" + clin.id + "\")'>✓ Has Strata — update profile</button>";
+  }
+  async function markClinicianStrata(clinicianId) {
+    var clin = allClinicians.find(function(c) { return String(c.id) === String(clinicianId); });
+    if (!clin) return;
+    if (!confirm("Mark " + fmtClinName(clin.name) + " as Strata-eligible (Med B)?\n\nThis updates their profile on the map.")) return;
+    var cur = await db.from("clinician_profiles").select("emr_capabilities").eq("clinician_id", clinicianId).maybeSingle();
+    if (cur.error) { showToast("Couldn't read profile: " + cur.error.message); return; }
+    var v = cur.data ? cur.data.emr_capabilities : null;
+    var next;
+    if (Array.isArray(v)) next = v.concat(["Strata"]);
+    else if (typeof v === "string" && v.trim()) next = v + ", Strata";
+    else if (v && typeof v === "object") next = Object.assign({}, v, { strata: true });
+    else next = { strata: true, therapyBoss: true, axxess: false, kinnser: false };
+    var out = cur.data
+      ? await db.from("clinician_profiles").update({ emr_capabilities: next }).eq("clinician_id", clinicianId)
+      : await db.from("clinician_profiles").insert({ clinician_id: clinicianId, emr_capabilities: next });
+    if (out.error) { showToast("Couldn't update profile: " + out.error.message); return; }
+    clin.emr_capabilities = next;
+    applyFilters();
+    showToast("🩺 " + fmtClinName(clin.name) + " marked Strata-eligible");
+  }
+
   function contactAvatarHtml(name) {
     var clin = contactDirMatch(name);
     if (clin && clin.photo_url) {
@@ -1230,6 +1285,7 @@
     var out = [];
     if (!ref || !name) return out;
     var clin = contactDirMatch(name);
+    if (strataNeeded(ref, clin, disc)) out.push({ cls: "danger", label: "🩺 Med B: needs Strata eligibility" });
     var realDisc = clin ? String(clin.discipline || "").toUpperCase().trim() : "";
     var allowed = [];
     (ref.disciplines || []).forEach(function(d) { String(d).toUpperCase().split("/").forEach(function(x) { if (x.trim()) allowed.push(x.trim()); }); });
@@ -2574,6 +2630,10 @@
       if (c.do_not_rehire)   flags += "<div class='suggest-flag danger'>🚫 Do-not-rehire</div>";
       if (c.zip_excluded)    flags += "<div class='suggest-flag danger'>⛔ Won't serve" + (refZip ? " " + esc(refZipLabel(refZip)) : " this area") + "</div>";
       if (c.agency_conflict) flags += "<div class='suggest-flag danger'>⛔ Restricted: " + esc(refAgencyName(refId)) + "</div>";
+      var sClin = allClinicians.find(function(x) { return String(x.id) === String(c.clinician_id); }) || null;
+      if (strataNeeded(ref, sClin, c.discipline)) {
+        flags += "<div class='suggest-flag warn'>🩺 Med B: needs Strata eligibility " + strataButtonHtml(sClin) + "</div>";
+      }
       var otherAg = (Array.isArray(c.restricted_agencies) ? c.restricted_agencies : []).filter(Boolean);
       var otherCl = (Array.isArray(c.restricted_clinicians) ? c.restricted_clinicians : []).filter(Boolean);
       if ((otherAg.length && !c.agency_conflict) || otherCl.length) {
