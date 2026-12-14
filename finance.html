@@ -1751,6 +1751,48 @@
 
   <!-- BILLING -->
   <div class="view" id="view-billing">
+    <!-- 💰 Collections — live from QuickBooks Online (home health agencies only).
+         Backend: migration 108 + edge functions qb-oauth / qb-sync-collections /
+         collections-ai. Module: COLL (search "const COLL"). -->
+    <div class="card" id="coll-card">
+      <h3>💰 Collections <span style="font-size:11.5px;font-weight:600;color:var(--muted);">— home health agencies · live from QuickBooks</span></h3>
+      <div id="coll-conn" style="font-size:12.5px;color:var(--muted);margin:0 0 10px;">Loading…</div>
+      <div class="actions" id="coll-actions" style="display:none;margin-top:0;">
+        <button id="coll-connect-btn" style="display:none;">🔗 Connect QuickBooks</button>
+        <button id="coll-sync-btn" style="display:none;">🔄 Sync now</button>
+        <button id="coll-summary-btn" class="btn-secondary" style="display:none;">🤖 Weekly summary</button>
+        <button id="coll-disconnect-btn" class="btn-secondary" style="display:none;">Disconnect</button>
+      </div>
+      <div id="coll-body" style="display:none;margin-top:12px;">
+        <div class="stat-strip" id="coll-aging"></div>
+        <div id="coll-recon" style="font-size:12px;color:var(--muted);margin:-6px 0 10px;"></div>
+        <div id="coll-unmapped" style="margin:0 0 10px;"></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px;">
+          <input id="coll-search" type="search" placeholder="Search agency or invoice #" style="padding:6px 10px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;width:240px;" />
+          <label style="font-size:12px;color:var(--muted);">Sort
+            <select id="coll-sort" style="padding:5px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;">
+              <option value="open">Open balance</option>
+              <option value="oldest">Oldest past due</option>
+              <option value="followup">Follow-up due</option>
+              <option value="name">Name</option>
+            </select>
+          </label>
+          <span id="coll-count" style="font-size:12px;color:var(--muted);"></span>
+        </div>
+        <div class="discrep-table-wrap" style="max-height:620px;">
+          <table class="discrep" id="coll-table"></table>
+        </div>
+        <div id="coll-ai" style="margin-top:14px;border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:#fafbff;">
+          <div style="font-weight:800;color:var(--blue);font-size:13px;margin-bottom:6px;">🤖 Collections assistant <span style="font-weight:600;color:var(--muted);font-size:11.5px;">— sees agency balances + your notes only (no payers / patients). Drafts are never sent automatically.</span></div>
+          <div id="coll-ai-log" style="font-size:12.5px;white-space:pre-wrap;max-height:360px;overflow:auto;"></div>
+          <div style="display:flex;gap:8px;margin-top:8px;">
+            <input id="coll-ai-q" type="text" placeholder="Ask e.g. “Who owes the most over 60 days?”" style="flex:1;padding:7px 10px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;" />
+            <button id="coll-ai-ask" type="button" style="padding:7px 14px;border-radius:6px;border:none;background:var(--accent);color:#fff;font-weight:700;cursor:pointer;">Ask</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- ① Run a VDR -->
     <div class="card">
       <h3>① Run a Visit Discrepancy Report (VDR)</h3>
@@ -18056,7 +18098,416 @@ const RENEW = (() => {
            insSendEmail: once(insSendEmail), insSendLog: once(insSendLog), insSendDelete: once(insSendDelete) };
 })();
 
+// ══════════════════════════════════════════════════════════════════
+// 💰 COLL — Collections (Finance → Billing), live from QuickBooks Online.
+// Home health agencies only. Tables from migration 108; QB access only
+// through the edge functions (tokens never reach the browser):
+//   qb-oauth            Connect / Disconnect (Intuit OAuth)
+//   qb-sync-collections pull open invoices + unapplied credits
+//   collections-ai      🤖 weekly summary / reminder draft / chat (Claude)
+// Agency vs not: qb_customer_map.is_agency (auto by the sync; admin can
+// override here). Undecided + non-agency customers are listed but never
+// counted in the agency totals or sent to the assistant.
+// ══════════════════════════════════════════════════════════════════
+const COLL = (() => {
+  let inited = false, busy = false;
+  let status = null, rows = [], map = new Map(), notes = [];
+  let openAgency = null, chatHistory = [];
+
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const money = n => (n < 0 ? "-" : "") + "$" + Math.abs(Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const mdy = d => d ? (d.slice(5, 7) + "/" + d.slice(8, 10) + "/" + d.slice(0, 4)) : "";
+  const todayIso = () => { const t = new Date(); return t.getFullYear() + "-" + String(t.getMonth() + 1).padStart(2, "0") + "-" + String(t.getDate()).padStart(2, "0"); };
+  function dpd(due) {
+    if (!due) return 0;
+    const t = new Date(todayIso() + "T00:00:00Z").getTime(), d = new Date(due + "T00:00:00Z").getTime();
+    return Math.max(0, Math.round((t - d) / 86400000));
+  }
+  const bucketOf = n => n <= 0 ? "current" : n <= 30 ? "1-30" : n <= 60 ? "31-60" : n <= 90 ? "61-90" : "90+";
+
+  async function callFn(name, body) {
+    const { data, error } = await db.functions.invoke(name, { body });
+    if (error) {
+      let msg = error.message || String(error);
+      try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (e) {}
+      throw new Error(msg);
+    }
+    if (data && data.error) throw new Error(data.error);
+    return data;
+  }
+
+  async function fetchAll(table, cols, orderCol) {
+    const out = [];
+    for (let from = 0; ; from += 1000) {
+      const { data, error } = await db.from(table).select(cols).order(orderCol).range(from, from + 999);
+      if (error) throw error;
+      out.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+    return out;
+  }
+
+  function init() {
+    if (inited) return;
+    inited = true;
+    $("coll-connect-btn").addEventListener("click", connect);
+    $("coll-sync-btn").addEventListener("click", sync);
+    $("coll-disconnect-btn").addEventListener("click", disconnect);
+    $("coll-summary-btn").addEventListener("click", summary);
+    $("coll-search").addEventListener("input", renderTable);
+    $("coll-sort").addEventListener("change", renderTable);
+    $("coll-ai-ask").addEventListener("click", ask);
+    $("coll-ai-q").addEventListener("keydown", e => { if (e.key === "Enter") ask(); });
+    $("coll-table").addEventListener("click", onTableClick);
+    $("coll-unmapped").addEventListener("click", onUnmappedClick);
+    load();
+  }
+
+  async function load() {
+    $("coll-actions").style.display = "flex";
+    const { data: st, error } = await db.rpc("qb_connection_status");
+    if (error) {
+      $("coll-conn").innerHTML = "<span style='color:#b45309;'>⚠ Collections isn't set up yet — run migration <code>108_qb_collections.sql</code>. (" + esc(error.message) + ")</span>";
+      return;
+    }
+    status = (st && st[0]) || null;
+    const connected = !!(status && status.connected);
+    $("coll-connect-btn").style.display = connected ? "none" : "";
+    $("coll-sync-btn").style.display = connected ? "" : "none";
+    $("coll-disconnect-btn").style.display = connected ? "" : "none";
+    $("coll-summary-btn").style.display = connected ? "" : "none";
+    if (!connected) {
+      $("coll-conn").innerHTML = "Not connected. <b>Connect QuickBooks</b> (read-only) to pull open invoices for every home health agency. You sign in to Intuit yourself; the portal never sees your QB password.";
+      $("coll-body").style.display = "none";
+      return;
+    }
+    let line = "✓ Connected" + (status.company_name ? " to <b>" + esc(status.company_name) + "</b>" : "") +
+      " · last synced " + (status.last_sync_at ? esc(new Date(status.last_sync_at).toLocaleString()) : "<b>never</b>");
+    if (status.last_sync_error) line += "<br><span style='color:#b91c1c;'>✗ Last sync failed: " + esc(status.last_sync_error) + "</span>";
+    if (status.refresh_expires_at) {
+      const days = Math.round((new Date(status.refresh_expires_at).getTime() - Date.now()) / 86400000);
+      if (days < 14) line += "<br><span style='color:#b45309;'>⚠ QB link expires in " + days + " day(s) — run a sync (or reconnect) to renew it.</span>";
+    }
+    $("coll-conn").innerHTML = line;
+    try {
+      const [r, m, n] = await Promise.all([
+        fetchAll("qb_open_invoices", "*", "qb_key"),
+        fetchAll("qb_customer_map", "*", "customer_qb_id"),
+        fetchAll("collections_notes", "*", "created_at"),
+      ]);
+      rows = r; notes = n.reverse();
+      map = new Map(m.map(x => [x.customer_qb_id, x]));
+    } catch (e) {
+      $("coll-conn").innerHTML += "<br><span style='color:#b91c1c;'>✗ " + esc(e.message || e) + "</span>";
+      return;
+    }
+    $("coll-body").style.display = "block";
+    render();
+  }
+
+  // ── grouping ──
+  function agencies() {
+    const by = new Map();
+    rows.forEach(r => {
+      const m = map.get(r.customer_qb_id);
+      if (!m || m.is_agency !== true) return;
+      let a = by.get(r.customer_qb_id);
+      if (!a) { a = { id: r.customer_qb_id, name: m.customer_name || r.customer_name, email: m.bill_email || "", items: [], open: 0, oldest: 0 }; by.set(r.customer_qb_id, a); }
+      const d = r.txn_type === "Invoice" ? dpd(r.due_date) : 0;
+      a.items.push(Object.assign({}, r, { dpd: d }));
+      a.open += Number(r.open_balance) || 0;
+      if (d > a.oldest && Number(r.open_balance) > 0) a.oldest = d;
+    });
+    by.forEach(a => {
+      a.open = Math.round(a.open * 100) / 100;
+      a.items.sort((x, y) => y.dpd - x.dpd || String(x.txn_date).localeCompare(String(y.txn_date)));
+      const an = notes.filter(n => n.customer_qb_id === a.id);
+      a.lastNote = an[0] || null;
+      const fu = an.filter(n => n.follow_up_on && n.status !== "paid").map(n => n.follow_up_on).sort();
+      a.followUp = fu[0] || null;
+    });
+    return Array.from(by.values());
+  }
+
+  function render() {
+    const list = agencies();
+    const b = { "current": 0, "1-30": 0, "31-60": 0, "61-90": 0, "90+": 0 };
+    list.forEach(a => a.items.forEach(it => { b[bucketOf(it.dpd)] += Number(it.open_balance) || 0; }));
+    const total = list.reduce((t, a) => t + a.open, 0);
+    $("coll-aging").innerHTML = Object.keys(b).map(k =>
+      `<div class="stat-pill${(k === "61-90" || k === "90+") && b[k] > 0 ? " flag" : ""}"><div class="lbl">${k === "current" ? "Current" : k + " days"}</div><div class="val">${money(b[k])}</div></div>`
+    ).join("") + `<div class="stat-pill"><div class="lbl">Agencies open</div><div class="val">${money(total)}</div></div>`;
+
+    const s = status && status.last_sync_summary;
+    const allOpen = rows.reduce((t, r) => t + (Number(r.open_balance) || 0), 0);
+    const excluded = allOpen - total;
+    let rec = `${list.length} agencies · ${money(total)} open · excluded (payers / patients / undecided) ${money(excluded)}`;
+    if (s && s.qb_ar_total != null) {
+      const diff = Math.round((s.qb_ar_total - allOpen) * 100) / 100;
+      rec += ` · QB A/R total ${money(s.qb_ar_total)}` + (Math.abs(diff) < 0.01
+        ? " <span style='color:#15803d;font-weight:700;'>✓ matches</span>"
+        : ` <span style='color:#b45309;'>(${money(diff)} not pulled — deposits / journal entries on customers)</span>`);
+    }
+    $("coll-recon").innerHTML = rec;
+    renderUnmapped();
+    renderTable();
+  }
+
+  function renderUnmapped() {
+    const byCust = new Map();
+    rows.forEach(r => byCust.set(r.customer_qb_id, (byCust.get(r.customer_qb_id) || 0) + (Number(r.open_balance) || 0)));
+    const undecided = [], notAgency = [];
+    byCust.forEach((amt, id) => {
+      const m = map.get(id);
+      const it = { id, name: m ? m.customer_name : (rows.find(r => r.customer_qb_id === id) || {}).customer_name, amt };
+      if (!m || m.is_agency == null) undecided.push(it); else if (m.is_agency === false) notAgency.push(it);
+    });
+    const line = (it, isAg) => `<div style="display:flex;gap:8px;align-items:center;padding:2px 0;">
+        <span style="flex:1;">${esc(it.name)} <span style="color:var(--muted);">${money(it.amt)}</span></span>
+        ${isAg !== true ? `<button type="button" data-map="${esc(it.id)}" data-val="1" style="font-size:11px;padding:2px 8px;">✓ Agency</button>` : ""}
+        ${isAg !== false ? `<button type="button" data-map="${esc(it.id)}" data-val="0" style="font-size:11px;padding:2px 8px;">✕ Not agency</button>` : ""}
+      </div>`;
+    let html = "";
+    if (undecided.length) {
+      html += `<details open style="background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:6px 10px;font-size:12px;margin-bottom:6px;">
+        <summary style="cursor:pointer;font-weight:700;color:#92400e;">⚠ ${undecided.length} QB customer(s) not classified yet — agency or not?</summary>
+        ${undecided.sort((a, b) => b.amt - a.amt).map(it => line(it, null)).join("")}</details>`;
+    }
+    if (notAgency.length) {
+      html += `<details style="border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-size:12px;">
+        <summary style="cursor:pointer;color:var(--muted);">Excluded — ${notAgency.length} payer / patient / other customer(s)</summary>
+        ${notAgency.sort((a, b) => b.amt - a.amt).map(it => line(it, false)).join("")}</details>`;
+    }
+    $("coll-unmapped").innerHTML = html;
+  }
+
+  async function onUnmappedClick(e) {
+    const btn = e.target.closest("button[data-map]");
+    if (!btn) return;
+    const id = btn.getAttribute("data-map"), val = btn.getAttribute("data-val") === "1";
+    const m = map.get(id) || { customer_qb_id: id, customer_name: (rows.find(r => r.customer_qb_id === id) || {}).customer_name || id };
+    btn.disabled = true;
+    const row = { customer_qb_id: id, customer_name: m.customer_name, bill_email: m.bill_email || null, agency_name: m.agency_name || null,
+                  is_agency: val, manual_override: true, updated_at: new Date().toISOString() };
+    const { error } = await db.from("qb_customer_map").upsert(row);
+    if (error) { btn.disabled = false; showToast("Couldn't save: " + error.message, "error"); return; }
+    map.set(id, Object.assign({}, m, row));
+    render();
+  }
+
+  function renderTable() {
+    const q = ($("coll-search").value || "").trim().toLowerCase();
+    const sort = $("coll-sort").value;
+    let list = agencies();
+    if (q) list = list.filter(a => a.name.toLowerCase().includes(q) || a.items.some(it => String(it.doc_number || "").toLowerCase().includes(q)));
+    list.sort((a, b) =>
+      sort === "oldest" ? b.oldest - a.oldest :
+      sort === "name" ? a.name.localeCompare(b.name) :
+      sort === "followup" ? String(a.followUp || "9999").localeCompare(String(b.followUp || "9999")) :
+      b.open - a.open);
+    $("coll-count").textContent = list.length + " agenc" + (list.length === 1 ? "y" : "ies");
+    const today = todayIso();
+    let html = `<thead><tr><th>Agency</th><th style="text-align:right;">Open</th><th style="text-align:right;">Oldest past due</th><th style="text-align:right;">Items</th><th>Last note / follow-up</th><th></th></tr></thead><tbody>`;
+    list.forEach(a => {
+      const isOpen = openAgency === a.id;
+      const fuDue = a.followUp && a.followUp <= today;
+      html += `<tr data-ag="${esc(a.id)}" style="cursor:pointer;${isOpen ? "background:#eef2ff;" : ""}">
+        <td><b>${isOpen ? "▾" : "▸"} ${esc(a.name)}</b></td>
+        <td style="text-align:right;font-weight:700;">${money(a.open)}</td>
+        <td style="text-align:right;${a.oldest > 90 ? "color:#b91c1c;font-weight:700;" : a.oldest > 30 ? "color:#b45309;" : ""}">${a.oldest ? a.oldest + " d" : "—"}</td>
+        <td style="text-align:right;">${a.items.length}</td>
+        <td style="font-size:11.5px;">${a.lastNote ? esc(a.lastNote.status) + " · " + esc(String(a.lastNote.note).slice(0, 60)) : "<span style='color:var(--muted);'>—</span>"}${a.followUp ? `<br><span style="${fuDue ? "color:#b91c1c;font-weight:700;" : "color:var(--muted);"}">📅 follow up ${mdy(a.followUp)}</span>` : ""}</td>
+        <td style="white-space:nowrap;"><button type="button" data-draft="${esc(a.id)}" style="font-size:11px;padding:3px 8px;">✉ Draft reminder</button></td>
+      </tr>`;
+      if (isOpen) html += `<tr><td colspan="6" style="background:#f8faff;">${detailHtml(a)}</td></tr>`;
+    });
+    if (!list.length) html += `<tr><td colspan="6" style="color:var(--muted);">${rows.length ? "No agencies match." : "Nothing synced yet — click 🔄 Sync now."}</td></tr>`;
+    $("coll-table").innerHTML = html + "</tbody>";
+  }
+
+  function detailHtml(a) {
+    const inv = `<table class="discrep" style="margin:4px 0 8px;background:#fff;"><thead><tr><th>Date</th><th>Type</th><th>Num</th><th>Due date</th><th style="text-align:right;">Past due</th><th style="text-align:right;">Amount</th><th style="text-align:right;">Open balance</th></tr></thead><tbody>` +
+      a.items.map(it => `<tr><td>${mdy(it.txn_date)}</td><td>${esc(it.txn_type === "CreditMemo" ? "Credit memo" : it.txn_type)}</td><td>${esc(it.doc_number || "")}</td><td>${mdy(it.due_date)}</td><td style="text-align:right;">${it.txn_type === "Invoice" ? it.dpd : ""}</td><td style="text-align:right;">${money(it.amount)}</td><td style="text-align:right;font-weight:700;">${money(it.open_balance)}</td></tr>`).join("") +
+      `</tbody></table>`;
+    const an = notes.filter(n => n.customer_qb_id === a.id);
+    const log = an.length ? an.slice(0, 20).map(n => `<div style="padding:3px 0;border-bottom:1px dashed #e5e7eb;"><span style="color:var(--muted);">${esc(new Date(n.created_at).toLocaleDateString())}</span> · <b>${esc(n.status)}</b>${n.doc_number ? " · #" + esc(n.doc_number) : ""}${n.follow_up_on ? " · 📅 " + mdy(n.follow_up_on) : ""} — ${esc(n.note)}</div>`).join("") : "<div style='color:var(--muted);'>No notes yet.</div>";
+    return inv + `<div style="font-size:12px;"><b>📝 Collections log</b>${a.email ? ` <span style="color:var(--muted);">· QB email ${esc(a.email)}</span>` : ""}${log}
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;align-items:center;" data-noteform="${esc(a.id)}">
+        <input type="text" data-f="note" placeholder="Note (called AP, promised payment…)" style="flex:1;min-width:220px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;" />
+        <input type="text" data-f="doc" placeholder="Invoice # (opt.)" style="width:110px;padding:5px 8px;border:1px solid var(--border);border-radius:6px;font-size:12px;" />
+        <select data-f="status" style="padding:5px 6px;border:1px solid var(--border);border-radius:6px;font-size:12px;"><option value="open">open</option><option value="promised">promised</option><option value="disputed">disputed</option><option value="paid">paid</option><option value="write_off">write off</option></select>
+        <label style="font-size:11.5px;color:var(--muted);">Follow up <input type="date" data-f="fu" style="padding:4px 6px;border:1px solid var(--border);border-radius:6px;font-size:12px;" /></label>
+        <button type="button" data-savenote="${esc(a.id)}" style="font-size:11.5px;padding:4px 10px;">Save note</button>
+      </div></div>`;
+  }
+
+  async function onTableClick(e) {
+    const draft = e.target.closest("button[data-draft]");
+    if (draft) { e.stopPropagation(); return draftEmail(draft.getAttribute("data-draft"), draft); }
+    const save = e.target.closest("button[data-savenote]");
+    if (save) return saveNote(save.getAttribute("data-savenote"), save);
+    if (e.target.closest("[data-noteform]") || e.target.closest("td[colspan]")) return;
+    const tr = e.target.closest("tr[data-ag]");
+    if (!tr) return;
+    const id = tr.getAttribute("data-ag");
+    openAgency = openAgency === id ? null : id;
+    renderTable();
+  }
+
+  async function saveNote(id, btn) {
+    const form = btn.closest("[data-noteform]");
+    const v = f => (form.querySelector(`[data-f="${f}"]`).value || "").trim();
+    if (!v("note")) { showToast("Type a note first.", "error"); return; }
+    btn.disabled = true;
+    const row = { customer_qb_id: id, note: v("note"), doc_number: v("doc") || null, status: v("status") || "open", follow_up_on: v("fu") || null };
+    const { data, error } = await db.from("collections_notes").insert(row).select().single();
+    btn.disabled = false;
+    if (error) { showToast("Couldn't save note: " + error.message, "error"); return; }
+    notes.unshift(data);
+    showToast("Note saved.");
+    render();
+  }
+
+  // ── QB connection ──
+  async function connect() {
+    const btn = $("coll-connect-btn");
+    btn.disabled = true;
+    try {
+      const r = await callFn("qb-oauth", { action: "start" });
+      location.href = r.url;
+    } catch (e) { btn.disabled = false; showToast("Connect failed: " + (e.message || e), "error"); }
+  }
+
+  // Intuit sends the admin back to finance.html?code=…&state=…&realmId=…
+  async function handleReturn() {
+    const p = new URLSearchParams(location.search);
+    if (!p.get("code") || !p.get("realmId") || !p.get("state")) return false;
+    const body = { action: "callback", code: p.get("code"), state: p.get("state"), realmId: p.get("realmId") };
+    history.replaceState(null, "", location.pathname + "?view=billing");
+    switchView("billing", true);
+    try {
+      const r = await callFn("qb-oauth", body);
+      showToast("✓ QuickBooks connected" + (r.company_name ? " — " + r.company_name : "") + ". Syncing…");
+      await load();
+      await sync();
+    } catch (e) {
+      showToast("QuickBooks connect failed: " + (e.message || e), "error");
+      await load();
+    }
+    return true;
+  }
+
+  async function disconnect() {
+    if (!confirm("Disconnect QuickBooks? The synced list stays until the next sync; you can reconnect any time.")) return;
+    try { await callFn("qb-oauth", { action: "disconnect" }); showToast("QuickBooks disconnected."); }
+    catch (e) { showToast("Disconnect failed: " + (e.message || e), "error"); }
+    load();
+  }
+
+  async function sync() {
+    if (busy) return;
+    busy = true;
+    const btn = $("coll-sync-btn");
+    btn.disabled = true; btn.textContent = "⏳ Syncing…";
+    try {
+      const r = await callFn("qb-sync-collections", {});
+      showToast(`✓ Synced ${r.invoices} open invoice(s), ${r.payments + r.credit_memos} credit(s)` + (r.undecided ? ` · ${r.undecided} customer(s) to classify` : ""));
+    } catch (e) { showToast("Sync failed: " + (e.message || e), "error"); }
+    btn.disabled = false; btn.textContent = "🔄 Sync now";
+    busy = false;
+    load();
+  }
+
+  // ── 🤖 assistant ──
+  function logAi(who, text) {
+    const box = $("coll-ai-log");
+    const div = document.createElement("div");
+    div.style.cssText = "padding:6px 0;border-bottom:1px solid #eef0f6;";
+    div.innerHTML = `<b style="color:${who === "You" ? "var(--accent)" : "var(--blue)"};">${esc(who)}:</b> `;
+    div.appendChild(document.createTextNode(text));
+    box.appendChild(div);
+    box.scrollTop = box.scrollHeight;
+    return div;
+  }
+
+  async function summary() {
+    const btn = $("coll-summary-btn");
+    btn.disabled = true;
+    const wait = logAi("Assistant", "Reading the agency balances… (this can take ~30s)");
+    try {
+      const r = await callFn("collections-ai", { mode: "summary" });
+      wait.remove(); logAi("Weekly summary", r.text);
+    } catch (e) { wait.remove(); logAi("Assistant", "✗ " + (e.message || e)); }
+    btn.disabled = false;
+  }
+
+  async function ask() {
+    const inp = $("coll-ai-q");
+    const q = inp.value.trim();
+    if (!q) return;
+    inp.value = "";
+    logAi("You", q);
+    const wait = logAi("Assistant", "…");
+    $("coll-ai-ask").disabled = true;
+    try {
+      const r = await callFn("collections-ai", { mode: "chat", question: q, history: chatHistory });
+      wait.remove(); logAi("Assistant", r.text);
+      chatHistory.push({ role: "user", content: q }, { role: "assistant", content: r.text });
+      chatHistory = chatHistory.slice(-12);
+    } catch (e) { wait.remove(); logAi("Assistant", "✗ " + (e.message || e)); }
+    $("coll-ai-ask").disabled = false;
+  }
+
+  async function draftEmail(id, btn) {
+    btn.disabled = true; const label = btn.textContent; btn.textContent = "⏳ Drafting…";
+    try {
+      const r = await callFn("collections-ai", { mode: "draft_email", customer_qb_id: id });
+      showDraft(r);
+    } catch (e) { showToast("Draft failed: " + (e.message || e), "error"); }
+    btn.disabled = false; btn.textContent = label;
+  }
+
+  function showDraft(r) {
+    let ov = $("coll-draft-ov");
+    if (!ov) {
+      ov = document.createElement("div");
+      ov.id = "coll-draft-ov";
+      ov.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:9999;display:flex;align-items:center;justify-content:center;";
+      ov.innerHTML = `<div style="background:#fff;border-radius:12px;padding:18px 20px;width:min(720px,94vw);max-height:90vh;overflow:auto;box-shadow:0 10px 40px rgba(0,0,0,.25);">
+        <div style="font-weight:800;color:var(--blue);margin-bottom:4px;">✉ Reminder draft</div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:8px;">Review and edit. Nothing is sent from the portal — copy it, or open it in your email app.</div>
+        <label style="font-size:12px;font-weight:700;">To <input id="coll-draft-to" type="text" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;" /></label>
+        <label style="font-size:12px;font-weight:700;display:block;margin-top:6px;">Subject <input id="coll-draft-subj" type="text" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;" /></label>
+        <textarea id="coll-draft-body" style="width:100%;height:320px;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:6px;font-size:12.5px;font-family:inherit;"></textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:8px;">
+          <button type="button" id="coll-draft-copy">📋 Copy</button>
+          <button type="button" id="coll-draft-mail">Open in email app</button>
+          <button type="button" id="coll-draft-close">Close</button>
+        </div></div>`;
+      document.body.appendChild(ov);
+      $("coll-draft-close").addEventListener("click", () => { ov.style.display = "none"; });
+      ov.addEventListener("click", e => { if (e.target === ov) ov.style.display = "none"; });
+      $("coll-draft-copy").addEventListener("click", async () => {
+        const txt = ($("coll-draft-subj").value ? "Subject: " + $("coll-draft-subj").value + "\n\n" : "") + $("coll-draft-body").value;
+        try { await navigator.clipboard.writeText(txt); showToast("Copied."); } catch (e) { showToast("Copy failed — select the text and copy.", "error"); }
+      });
+      $("coll-draft-mail").addEventListener("click", () => {
+        location.href = "mailto:" + encodeURIComponent($("coll-draft-to").value.trim()) +
+          "?subject=" + encodeURIComponent($("coll-draft-subj").value) + "&body=" + encodeURIComponent($("coll-draft-body").value);
+      });
+    }
+    $("coll-draft-to").value = r.to || "";
+    $("coll-draft-subj").value = r.subject || "";
+    $("coll-draft-body").value = r.body || "";
+    ov.style.display = "flex";
+  }
+
+  return { init, load, handleReturn };
+})();
+
 function maybeInitVdr() {
+  if (currentRole === "admin") COLL.init();
   if (currentRole === "admin") VDR.init();
   if (currentRole === "admin") IIF.init();
   if (currentRole === "admin") ATTACH.init();
@@ -18093,10 +18544,13 @@ const _origLaunchApp = launchApp;
 launchApp = async function(user) {
   await _origLaunchApp(user);
   if (currentRole === "admin") {
+    // Returning from Intuit's Connect-QuickBooks consent page
+    // (?code=…&state=…&realmId=…) — finish the link, land on Billing.
+    try { if (await COLL.handleReturn()) return; } catch (e) { console.warn("[COLL] return", e); }
     // If URL deep-links to billing or qbtools, init the right modules immediately
     const params = new URLSearchParams(location.search);
     const v = params.get("view") || "landing";
-    if (v === "billing")  { VDR.init(); IIF.init(); ATTACH.init(); }
+    if (v === "billing")  { COLL.init(); VDR.init(); IIF.init(); ATTACH.init(); }
     if (v === "qbtools")  { BANK.init(); HIST.init(); QBCUST.init(); PARK.init(); }
     if (v === "expenses") { EXP.init(); EDOC.init(); }
     if (v === "payroll")  { cprPayRatesInit(); }
