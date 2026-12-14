@@ -1824,37 +1824,36 @@
 
     <!-- ④ Invoice Converter (IIF cleanup for QuickBooks import) -->
     <div class="card">
-      <h3>④ Invoice Converter (IIF)</h3>
+      <h3>④ Invoice Converter → SaaSant invoices (per-visit lines)</h3>
       <p style="font-size:12.5px;color:var(--muted);margin:0 0 12px;">
-        Drop a raw <code>.iif</code> export (tab-delimited QuickBooks Intuit
-        format). The converter strips bookkeeping cruft columns
-        (<code>!TRNS / TRNSID / TRNSTYPE / ACCNT / CLASS / MEMO / CLEAR /
-        TOPRINT / ADDR1 / ADDR5 / PAID</code>), drops rows with TAXABLE or
-        negative AMOUNT, renames columns to <code>Invoice Date /
-        Customer / Invoice No / Due Date</code>, and normalizes
-        "<code>Medicare</code>" → "<code>Medicare Part B.</code>". Output is a
-        cleaned tab-delimited <code>.iif</code> ready for import.
+        <b>Step 1</b> — drop the TherapyBoss <code>.iif</code> export (decides which
+        invoices, with their customer, dates and totals). <b>Step 2</b> — drop the
+        <b>"Bills with service items"</b> <code>.xlsx</code> (the visit lines).
+        You get one SaaSant invoice XLSX: one QB invoice per Invoice No with a line
+        per visit. PTCC / OTCC / STCC lines are removed automatically and every
+        invoice is checked against the IIF total. The cleaned <code>.iif</code>
+        stays available as a fallback.
       </p>
 
       <label class="dropzone" id="iif-dropzone" for="iif-file-input">
         <input type="file" id="iif-file-input" accept=".iif,.IIF,.txt" />
         <div class="dz-icon">🧾</div>
-        <div class="dz-title" id="iif-dz-title">Drop .iif file here, or click to choose</div>
-        <div class="dz-sub" id="iif-dz-sub">Tab-delimited Intuit Interchange Format export</div>
+        <div class="dz-title" id="iif-dz-title">Step 1 · Drop the TB .iif export</div>
+        <div class="dz-sub" id="iif-dz-sub">Invoices, customers and due dates — click to choose</div>
       </label>
 
       <label class="dropzone" id="iif-bills-dropzone" for="iif-bills-input" style="margin-top:10px;">
         <input type="file" id="iif-bills-input" accept=".xlsx,.xls" />
-        <div class="dz-icon">🧪</div>
-        <div class="dz-title" id="iif-bills-dz-title">Optional · beta — drop the "Bills with service items" .xlsx</div>
-        <div class="dz-sub" id="iif-bills-dz-sub">TB Open Bills → green Excel icon → <b>With service items</b>. Builds a SaaSant invoice XLSX with per-visit lines. The cleaned .iif download is unchanged.</div>
+        <div class="dz-icon">📑</div>
+        <div class="dz-title" id="iif-bills-dz-title">Step 2 · Drop the "Bills with service items" .xlsx</div>
+        <div class="dz-sub" id="iif-bills-dz-sub">TB Open Bills → green Excel icon → <b>With service items</b> — the per-visit lines</div>
       </label>
 
       <div id="iif-status" style="margin-top:12px;font-size:13px;color:var(--muted);min-height:18px;"></div>
 
       <div class="actions" id="iif-actions" style="display:none;">
-        <button id="iif-download-btn">⬇ Download cleaned .iif</button>
-        <button id="iif-lines-btn" style="display:none;">⬇ SaaSant invoice XLSX (beta · service lines)</button>
+        <button id="iif-lines-btn" style="display:none;">⬇ Download SaaSant invoices XLSX</button>
+        <button id="iif-download-btn" class="btn-secondary" title="Only if a SaaSant upload fails — imports invoice totals without visit lines">⬇ Fallback: cleaned .iif</button>
         <button id="iif-reset-btn" class="btn-secondary">Reset</button>
       </div>
 
@@ -11630,9 +11629,10 @@ const IIF = (function() {
   let counts = { rowsIn: 0, rowsOut: 0, droppedTaxable: 0, droppedNegative: 0, droppedBlank: 0, customers: 0 };
   let sourceFilename = "";
   let initialized = false;
-  // 🧪 Beta: TB "Bills with service items" export — per-visit lines keyed
-  // by Bill # (= IIF DOCNUM / Invoice No). Feeds the SaaSant invoice XLSX
-  // alongside (never instead of) the production cleaned-.iif flow.
+  // TB "Bills with service items" export — per-visit lines keyed by
+  // Bill # (= IIF DOCNUM / Invoice No). Feeds the SaaSant invoice XLSX,
+  // which is the standard ④ output since Dec 2026; the cleaned .iif is
+  // kept as a fallback download only.
   let billsLines = null;     // Map<billNo, {lines:[{dateVal,type,clinician,cpt,units,charge}], total}>
   let billsFilename = "";
   let billsRowCount = 0;
@@ -11986,9 +11986,14 @@ const IIF = (function() {
       }
     }
     if (!ready) {
-      recon.style.display = (billsLines && !cleanedRows.length) ? "block" : "none";
-      recon.innerHTML = (billsLines && !cleanedRows.length)
-        ? "<span style='color:#92400e;'>Drop the .iif too — the IIF decides which invoices export; the xlsx supplies their lines.</span>" : "";
+      var onlyIif = cleanedRows.length > 0 && !(billsLines && billsLines.size);
+      var onlyBills = billsLines && !cleanedRows.length;
+      recon.style.display = (onlyIif || onlyBills) ? "block" : "none";
+      recon.innerHTML = onlyIif
+        ? "<span style='color:#92400e;font-weight:700;'>Step 2: drop the \"Bills with service items\" .xlsx to build the SaaSant invoices.</span> <span style='color:var(--muted);'>(The cleaned .iif fallback is available below.)</span>"
+        : onlyBills
+          ? "<span style='color:#92400e;font-weight:700;'>Step 1: drop the .iif too</span> <span style='color:var(--muted);'>— the IIF decides which invoices export; the xlsx supplies their lines.</span>"
+          : "";
       return;
     }
     const plan = buildLinesPlan();
@@ -12073,11 +12078,11 @@ const IIF = (function() {
     billsLines = null; billsFilename = ""; billsRowCount = 0;
     document.getElementById("iif-actions").style.display = "none";
     document.getElementById("iif-preview-card").style.display = "none";
-    document.getElementById("iif-dz-title").textContent = "Drop .iif file here, or click to choose";
-    document.getElementById("iif-dz-sub").textContent = "Tab-delimited Intuit Interchange Format export";
+    document.getElementById("iif-dz-title").textContent = "Step 1 · Drop the TB .iif export";
+    document.getElementById("iif-dz-sub").textContent = "Invoices, customers and due dates — click to choose";
     document.getElementById("iif-file-input").value = "";
-    document.getElementById("iif-bills-dz-title").textContent = "Optional · beta — drop the \"Bills with service items\" .xlsx";
-    document.getElementById("iif-bills-dz-sub").innerHTML = "TB Open Bills → green Excel icon → <b>With service items</b>. Builds a SaaSant invoice XLSX with per-visit lines. The cleaned .iif download is unchanged.";
+    document.getElementById("iif-bills-dz-title").textContent = "Step 2 · Drop the \"Bills with service items\" .xlsx";
+    document.getElementById("iif-bills-dz-sub").innerHTML = "TB Open Bills → green Excel icon → <b>With service items</b> — the per-visit lines";
     document.getElementById("iif-bills-input").value = "";
     document.getElementById("iif-lines-btn").style.display = "none";
     document.getElementById("iif-lines-recon").style.display = "none";
