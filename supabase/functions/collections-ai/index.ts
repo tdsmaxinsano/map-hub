@@ -190,9 +190,15 @@ async function loadAgencyBook(admin: any) {
   if (!ids.length) return { agencies: [], totals: {} as Record<string, number>, grand: 0 };
 
   const { data: inv, error: iErr } = await admin.from("qb_open_invoices")
-    .select("customer_qb_id, txn_type, doc_number, txn_date, due_date, amount, open_balance")
+    .select("qb_key, customer_qb_id, txn_type, doc_number, txn_date, due_date, amount, open_balance")
     .in("customer_qb_id", ids).limit(10000);
   if (iErr) throw new Error("qb_open_invoices: " + iErr.message);
+
+  // ⏸ On-hold invoices (migration 109) are left out entirely — never in a
+  // summary, a reminder draft or a chat answer. Missing table = no holds.
+  const { data: holds } = await admin.from("collections_holds").select("qb_key");
+  const held = new Set((holds ?? []).map((h: any) => h.qb_key));
+  const invOpen = (inv ?? []).filter((r: any) => !held.has(r.qb_key));
 
   const { data: notes } = await admin.from("collections_notes")
     .select("customer_qb_id, doc_number, note, status, follow_up_on, created_at")
@@ -201,7 +207,7 @@ async function loadAgencyBook(admin: any) {
   const today = new Date();
   const totals: Record<string, number> = { "current": 0, "1-30": 0, "31-60": 0, "61-90": 0, "90+": 0 };
   const agencies = (map ?? []).map((m: any) => {
-    const items = (inv ?? []).filter((r: any) => r.customer_qb_id === m.customer_qb_id).map((r: any) => {
+    const items = invOpen.filter((r: any) => r.customer_qb_id === m.customer_qb_id).map((r: any) => {
       const dpd = r.txn_type === "Invoice" ? daysPastDue(r.due_date, today) : 0;
       return {
         type: r.txn_type, num: r.doc_number, date: r.txn_date, due: r.due_date,

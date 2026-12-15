@@ -18112,6 +18112,7 @@ const RENEW = (() => {
 const COLL = (() => {
   let inited = false, busy = false;
   let status = null, rows = [], map = new Map(), notes = [];
+  let holds = new Map();   // qb_key → hold row (migration 109) — ⏸ On hold invoices
   let openAgency = null, chatHistory = [];
 
   const $ = id => document.getElementById(id);
@@ -18198,6 +18199,9 @@ const COLL = (() => {
       ]);
       rows = r; notes = n.reverse();
       map = new Map(m.map(x => [x.customer_qb_id, x]));
+      // Holds are optional until migration 109 runs.
+      const { data: h, error: hErr } = await db.from("collections_holds").select("*").limit(5000);
+      holds = new Map(hErr ? [] : (h || []).map(x => [x.qb_key, x]));
     } catch (e) {
       $("coll-conn").innerHTML += "<br><span style='color:#b91c1c;'>✗ " + esc(e.message || e) + "</span>";
       return;
@@ -18213,14 +18217,17 @@ const COLL = (() => {
       const m = map.get(r.customer_qb_id);
       if (!m || m.is_agency !== true) return;
       let a = by.get(r.customer_qb_id);
-      if (!a) { a = { id: r.customer_qb_id, name: m.customer_name || r.customer_name, email: m.bill_email || "", items: [], open: 0, oldest: 0 }; by.set(r.customer_qb_id, a); }
+      if (!a) { a = { id: r.customer_qb_id, name: m.customer_name || r.customer_name, email: m.bill_email || "", items: [], open: 0, oldest: 0, heldTotal: 0, heldCount: 0 }; by.set(r.customer_qb_id, a); }
       const d = r.txn_type === "Invoice" ? dpd(r.due_date) : 0;
-      a.items.push(Object.assign({}, r, { dpd: d }));
+      const hold = holds.get(r.qb_key) || null;
+      a.items.push(Object.assign({}, r, { dpd: d, hold }));
+      if (hold) { a.heldTotal += Number(r.open_balance) || 0; a.heldCount++; return; }
       a.open += Number(r.open_balance) || 0;
       if (d > a.oldest && Number(r.open_balance) > 0) a.oldest = d;
     });
     by.forEach(a => {
       a.open = Math.round(a.open * 100) / 100;
+      a.heldTotal = Math.round(a.heldTotal * 100) / 100;
       a.items.sort((x, y) => y.dpd - x.dpd || String(x.txn_date).localeCompare(String(y.txn_date)));
       const an = notes.filter(n => n.customer_qb_id === a.id);
       a.lastNote = an[0] || null;
@@ -18233,16 +18240,19 @@ const COLL = (() => {
   function render() {
     const list = agencies();
     const b = { "current": 0, "1-30": 0, "31-60": 0, "61-90": 0, "90+": 0 };
-    list.forEach(a => a.items.forEach(it => { b[bucketOf(it.dpd)] += Number(it.open_balance) || 0; }));
+    list.forEach(a => a.items.forEach(it => { if (!it.hold) b[bucketOf(it.dpd)] += Number(it.open_balance) || 0; }));
     const total = list.reduce((t, a) => t + a.open, 0);
+    const heldTotal = list.reduce((t, a) => t + a.heldTotal, 0);
+    const heldCount = list.reduce((t, a) => t + a.heldCount, 0);
     $("coll-aging").innerHTML = Object.keys(b).map(k =>
       `<div class="stat-pill${(k === "61-90" || k === "90+") && b[k] > 0 ? " flag" : ""}"><div class="lbl">${k === "current" ? "Current" : k + " days"}</div><div class="val">${money(b[k])}</div></div>`
-    ).join("") + `<div class="stat-pill"><div class="lbl">Agencies open</div><div class="val">${money(total)}</div></div>`;
+    ).join("") + `<div class="stat-pill"><div class="lbl">Agencies open</div><div class="val">${money(total)}</div></div>` +
+      (heldCount ? `<div class="stat-pill" title="Set aside — not in the totals or reminder emails"><div class="lbl">⏸ On hold · ${heldCount}</div><div class="val" style="color:#64748b;">${money(heldTotal)}</div></div>` : "");
 
     const s = status && status.last_sync_summary;
     const allOpen = rows.reduce((t, r) => t + (Number(r.open_balance) || 0), 0);
-    const excluded = allOpen - total;
-    let rec = `${list.length} agencies · ${money(total)} open · excluded (payers / patients / undecided) ${money(excluded)}`;
+    const excluded = allOpen - total - heldTotal;
+    let rec = `${list.length} agencies · ${money(total)} open` + (heldCount ? ` · ⏸ on hold ${money(heldTotal)}` : "") + ` · excluded (payers / patients / undecided) ${money(excluded)}`;
     if (s && s.qb_ar_total != null) {
       const diff = Math.round((s.qb_ar_total - allOpen) * 100) / 100;
       rec += ` · QB A/R total ${money(s.qb_ar_total)}` + (Math.abs(diff) < 0.01
@@ -18314,7 +18324,7 @@ const COLL = (() => {
       const fuDue = a.followUp && a.followUp <= today;
       html += `<tr data-ag="${esc(a.id)}" style="cursor:pointer;${isOpen ? "background:#eef2ff;" : ""}">
         <td><b>${isOpen ? "▾" : "▸"} ${esc(a.name)}</b></td>
-        <td style="text-align:right;font-weight:700;">${money(a.open)}</td>
+        <td style="text-align:right;font-weight:700;">${money(a.open)}${a.heldCount ? `<br><span style="font-size:11px;font-weight:600;color:#64748b;">⏸ ${money(a.heldTotal)} on hold</span>` : ""}</td>
         <td style="text-align:right;${a.oldest > 90 ? "color:#b91c1c;font-weight:700;" : a.oldest > 30 ? "color:#b45309;" : ""}">${a.oldest ? a.oldest + " d" : "—"}</td>
         <td style="text-align:right;">${a.items.length}</td>
         <td style="font-size:11.5px;">${a.lastNote ? esc(a.lastNote.status) + " · " + esc(String(a.lastNote.note).slice(0, 60)) : "<span style='color:var(--muted);'>—</span>"}${a.followUp ? `<br><span style="${fuDue ? "color:#b91c1c;font-weight:700;" : "color:var(--muted);"}">📅 follow up ${mdy(a.followUp)}</span>` : ""}</td>
@@ -18327,8 +18337,11 @@ const COLL = (() => {
   }
 
   function detailHtml(a) {
-    const inv = `<table class="discrep" style="margin:4px 0 8px;background:#fff;"><thead><tr><th>Date</th><th>Type</th><th>Num</th><th>Due date</th><th style="text-align:right;">Past due</th><th style="text-align:right;">Amount</th><th style="text-align:right;">Open balance</th></tr></thead><tbody>` +
-      a.items.map(it => `<tr><td>${mdy(it.txn_date)}</td><td>${esc(it.txn_type === "CreditMemo" ? "Credit memo" : it.txn_type)}</td><td>${esc(it.doc_number || "")}</td><td>${mdy(it.due_date)}</td><td style="text-align:right;">${it.txn_type === "Invoice" ? it.dpd : ""}</td><td style="text-align:right;">${money(it.amount)}</td><td style="text-align:right;font-weight:700;">${money(it.open_balance)}</td></tr>`).join("") +
+    const inv = `<table class="discrep" style="margin:4px 0 8px;background:#fff;"><thead><tr><th>Date</th><th>Type</th><th>Num</th><th>Due date</th><th style="text-align:right;">Past due</th><th style="text-align:right;">Amount</th><th style="text-align:right;">Open balance</th><th></th></tr></thead><tbody>` +
+      a.items.map(it => `<tr style="${it.hold ? "color:#94a3b8;" : ""}"><td>${mdy(it.txn_date)}</td><td>${esc(it.txn_type === "CreditMemo" ? "Credit memo" : it.txn_type)}</td><td>${esc(it.doc_number || "")}</td><td>${mdy(it.due_date)}</td><td style="text-align:right;">${it.txn_type === "Invoice" ? it.dpd : ""}</td><td style="text-align:right;">${money(it.amount)}</td><td style="text-align:right;font-weight:700;">${money(it.open_balance)}</td>
+        <td style="white-space:nowrap;">${it.txn_type !== "Invoice" ? "" : it.hold
+          ? `<span title="${esc(it.hold.reason || "")}" style="font-size:11px;font-weight:700;">⏸ On hold${it.hold.reason ? " · " + esc(it.hold.reason) : ""}</span> <button type="button" data-release="${esc(it.qb_key)}" style="font-size:11px;padding:2px 8px;">▶ Release</button>`
+          : `<button type="button" data-hold="${esc(it.qb_key)}" title="Set aside — leaves the totals and reminder emails; QuickBooks is not changed" style="font-size:11px;padding:2px 8px;">⏸ Hold</button>`}</td></tr>`).join("") +
       `</tbody></table>`;
     const an = notes.filter(n => n.customer_qb_id === a.id);
     const log = an.length ? an.slice(0, 20).map(n => `<div style="padding:3px 0;border-bottom:1px dashed #e5e7eb;"><span style="color:var(--muted);">${esc(new Date(n.created_at).toLocaleDateString())}</span> · <b>${esc(n.status)}</b>${n.doc_number ? " · #" + esc(n.doc_number) : ""}${n.follow_up_on ? " · 📅 " + mdy(n.follow_up_on) : ""} — ${esc(n.note)}</div>`).join("") : "<div style='color:var(--muted);'>No notes yet.</div>";
@@ -18347,6 +18360,10 @@ const COLL = (() => {
     if (draft) { e.stopPropagation(); return draftEmail(draft.getAttribute("data-draft"), draft); }
     const save = e.target.closest("button[data-savenote]");
     if (save) return saveNote(save.getAttribute("data-savenote"), save);
+    const holdBtn = e.target.closest("button[data-hold]");
+    if (holdBtn) return holdInvoice(holdBtn.getAttribute("data-hold"), holdBtn);
+    const relBtn = e.target.closest("button[data-release]");
+    if (relBtn) return releaseInvoice(relBtn.getAttribute("data-release"), relBtn);
     if (e.target.closest("[data-noteform]") || e.target.closest("td[colspan]")) return;
     const tr = e.target.closest("tr[data-ag]");
     if (!tr) return;
@@ -18366,6 +18383,31 @@ const COLL = (() => {
     if (error) { showToast("Couldn't save note: " + error.message, "error"); return; }
     notes.unshift(data);
     showToast("Note saved.");
+    render();
+  }
+
+  // ── ⏸ On hold (migration 109) — invoice stays in QB, leaves totals + reminders ──
+  async function holdInvoice(qbKey, btn) {
+    const r = rows.find(x => x.qb_key === qbKey);
+    if (!r) return;
+    const reason = prompt("Put invoice #" + (r.doc_number || "") + " on hold?\nIt leaves the totals and reminder emails (QuickBooks is not changed).\n\nReason (optional):", "");
+    if (reason === null) return;
+    btn.disabled = true;
+    const row = { qb_key: qbKey, customer_qb_id: r.customer_qb_id, doc_number: r.doc_number || null, reason: reason.trim() || null };
+    const { data, error } = await db.from("collections_holds").upsert(row).select().single();
+    if (error) { btn.disabled = false; showToast("Couldn't put on hold: " + error.message + (/collections_holds/.test(error.message) ? " (run migration 109)" : ""), "error"); return; }
+    holds.set(qbKey, data);
+    showToast("⏸ Invoice #" + (r.doc_number || "") + " on hold.");
+    render();
+  }
+
+  async function releaseInvoice(qbKey, btn) {
+    btn.disabled = true;
+    const { error } = await db.from("collections_holds").delete().eq("qb_key", qbKey);
+    if (error) { btn.disabled = false; showToast("Couldn't release: " + error.message, "error"); return; }
+    const h = holds.get(qbKey);
+    holds.delete(qbKey);
+    showToast("▶ Invoice #" + ((h && h.doc_number) || "") + " is back in collections.");
     render();
   }
 
