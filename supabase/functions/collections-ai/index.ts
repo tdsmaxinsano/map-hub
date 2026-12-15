@@ -1,5 +1,6 @@
 // collections-ai — 🤖 Collections assistant (Finance → Billing → 💰 Collections).
-// Admin only. Uses Claude (Anthropic API, secret ANTHROPIC_API_KEY).
+// Admin only. Uses OpenAI (ChatGPT API, secret OPENAI_API_KEY — the same
+// key the clinician-profile AI already uses).
 //
 // POST { mode: "summary" }
 //   → { text }  ranked "chase first" list + what changed + oddities
@@ -21,7 +22,6 @@
 // Deploy: supabase functions deploy collections-ai --project-ref jpemlcuxjvynlbeygukb
 
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
-import Anthropic from "npm:@anthropic-ai/sdk";
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2";
 
 // ── QuickBooks / auth helpers (inlined so this file deploys on its own
@@ -161,7 +161,7 @@ async function qbQueryAll(token: string, realmId: string, entity: string, where 
 }
 // ── end helpers ──
 
-const MODEL = "claude-opus-5-5";
+const MODEL = "gpt-4o";   // same model as clinician-profile-ai; change here only
 const MAX_QUESTION = 2000;
 const MAX_HISTORY = 12;
 
@@ -228,8 +228,28 @@ async function loadAgencyBook(admin: any) {
   return { agencies, totals, grand };
 }
 
-function textOf(msg: any): string {
-  return (msg?.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n").trim();
+// One chat-completions call. Returns the reply text or throws.
+async function chat(apiKey: string, system: string, messages: { role: string; content: string }[],
+                    maxTokens: number, jsonMode = false): Promise<string> {
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": `Bearer ${apiKey}` },
+    body: JSON.stringify({
+      model: MODEL,
+      max_tokens: maxTokens,
+      temperature: 0.2,
+      ...(jsonMode ? { response_format: { type: "json_object" } } : {}),
+      messages: [{ role: "system", content: system }, ...messages],
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = (data && data.error && data.error.message) || res.statusText;
+    throw new Error(`AI service error (${res.status}): ${msg}`);
+  }
+  const text = String(data?.choices?.[0]?.message?.content ?? "").trim();
+  if (!text) throw new Error("Empty response from the AI service");
+  return text;
 }
 
 const BASE_SYSTEM = `You are the collections assistant for ${COMPANY}, a therapy staffing company that bills home health agencies for PT/OT/ST visits. You work from a JSON snapshot of open accounts receivable pulled from QuickBooks Online (agencies only). Today is {TODAY}.
@@ -244,8 +264,8 @@ Rules:
 serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   try {
-    const apiKey = Deno.env.get("ANTHROPIC_API_KEY") ?? "";
-    if (!apiKey) return json({ error: "Server missing ANTHROPIC_API_KEY secret" }, 500);
+    const apiKey = Deno.env.get("OPENAI_API_KEY") ?? "";
+    if (!apiKey) return json({ error: "Server missing OPENAI_API_KEY secret" }, 500);
     const admin = serviceClient();
     const who = await requireAdmin(req, admin);
     if (who instanceof Response) return who;
@@ -255,39 +275,25 @@ serve(async (req) => {
     const book = await loadAgencyBook(admin);
     if (!book.agencies.length) return json({ error: "No open agency balances synced yet — run 🔄 Sync now first" }, 400);
 
-    const client = new Anthropic({ apiKey });
     const system = BASE_SYSTEM.replace("{TODAY}", new Date().toISOString().slice(0, 10));
 
     if (mode === "summary") {
       const snapshot = { aging_totals: book.totals, grand_total: book.grand, agencies: book.agencies };
-      const msg = await client.messages.create({
-        model: MODEL,
-        max_tokens: 8000,
-        thinking: { type: "adaptive" },
-        system,
-        messages: [{
-          role: "user",
-          content: `Snapshot:\n${JSON.stringify(snapshot)}\n\nWrite this week's collections brief:\n1. "Chase first" — the 5 to 8 agencies to contact first, each with one line: open total, oldest days past due, and why (size, age, broken promise, follow-up due).\n2. "Due for follow-up" — any notes with follow_up_on today or earlier.\n3. "Oddities to clean up in QB" — tiny leftover balances (under $50) on mostly-paid invoices, invoices over 365 days, unapplied payments/credits that could be applied.\n4. One closing line with the aging totals.\nKeep it under 350 words.`,
-        }],
-      });
-      return json({ text: textOf(msg), model: MODEL });
+      const text = await chat(apiKey, system, [{
+        role: "user",
+        content: `Snapshot:\n${JSON.stringify(snapshot)}\n\nWrite this week's collections brief:\n1. "Chase first" — the 5 to 8 agencies to contact first, each with one line: open total, oldest days past due, and why (size, age, broken promise, follow-up due).\n2. "Due for follow-up" — any notes with follow_up_on today or earlier.\n3. "Oddities to clean up in QB" — tiny leftover balances (under $50) on mostly-paid invoices, invoices over 365 days, unapplied payments/credits that could be applied.\n4. One closing line with the aging totals.\nKeep it under 350 words.`,
+      }], 1500);
+      return json({ text, model: MODEL });
     }
 
     if (mode === "draft_email") {
       const id = String(body?.customer_qb_id || "");
       const ag = book.agencies.find((a: any) => a.customer_qb_id === id);
       if (!ag) return json({ error: "That customer is not a synced agency with an open balance" }, 400);
-      const msg = await client.messages.create({
-        model: MODEL,
-        max_tokens: 4000,
-        thinking: { type: "adaptive" },
-        system,
-        messages: [{
-          role: "user",
-          content: `Agency account:\n${JSON.stringify(ag)}\n\nDraft a courteous past-due reminder email from the ${COMPANY} billing team to this agency's accounts payable.\n- List every open invoice with an open balance > 0 that is past due, as lines "Invoice #<num> — dated <date> — $<open> open (<days> days past due)". Use the exact numbers.\n- Mention any unapplied payment/credit on account and offer to apply it.\n- If a note shows a dispute or a promised payment date, acknowledge it instead of demanding payment.\n- Ask them to reply with payment status or remittance details. No threats, no late fees.\n- Sign off as "Billing Team, ${COMPANY}".\nReturn ONLY JSON: {"subject": "...", "body": "..."} (body is plain text with line breaks).`,
-        }],
-      });
-      const raw = textOf(msg);
+      const raw = await chat(apiKey, system, [{
+        role: "user",
+        content: `Agency account:\n${JSON.stringify(ag)}\n\nDraft a courteous past-due reminder email from the ${COMPANY} billing team to this agency's accounts payable.\n- List every open invoice with an open balance > 0 that is past due, as lines "Invoice #<num> — dated <date> — $<open> open (<days> days past due)". Use the exact numbers.\n- Mention any unapplied payment/credit on account and offer to apply it.\n- If a note shows a dispute or a promised payment date, acknowledge it instead of demanding payment.\n- Ask them to reply with payment status or remittance details. No threats, no late fees.\n- Sign off as "Billing Team, ${COMPANY}".\nReturn ONLY JSON: {"subject": "...", "body": "..."} (body is plain text with line breaks).`,
+      }], 1500, true);
       let subject = "", text = raw;
       try {
         const m = raw.match(/\{[\s\S]*\}/);
@@ -307,14 +313,9 @@ serve(async (req) => {
       // history must start with a user turn
       while (history.length && history[0].role !== "user") history.shift();
       const snapshot = { aging_totals: book.totals, grand_total: book.grand, agencies: book.agencies };
-      const msg = await client.messages.create({
-        model: MODEL,
-        max_tokens: 6000,
-        thinking: { type: "adaptive" },
-        system: system + `\n\nCurrent snapshot (agencies only):\n${JSON.stringify(snapshot)}\n\nAnswer the user's questions about collections from this snapshot. Be brief.`,
-        messages: [...history, { role: "user", content: question }],
-      });
-      return json({ text: textOf(msg), model: MODEL });
+      const text = await chat(apiKey, system + `\n\nCurrent snapshot (agencies only):\n${JSON.stringify(snapshot)}\n\nAnswer the user's questions about collections from this snapshot. Be brief.`,
+        [...history, { role: "user", content: question }], 1200);
+      return json({ text, model: MODEL });
     }
 
     return json({ error: "Unknown mode" }, 400);
