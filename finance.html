@@ -1604,6 +1604,47 @@
       </div>
     </div>
 
+    <!-- 🚫 Lost Check Monitor — lost checks that were replaced; alerts if the
+         original clears in QuickBooks. Migration 110 + edge function
+         lost-check-monitor. Module: LOST (search "const LOST"). -->
+    <div class="card" id="lc-card">
+      <h3>🚫 Lost Check Monitor</h3>
+      <p style="font-size:12.5px;color:var(--muted);margin:0 0 10px;">
+        Log a check when the payee loses it and you replace it (new check or Zelle). The monitor looks the
+        original up in QuickBooks: if it ever shows as <b>cleared</b> (matched to a bank item = cashed), it turns
+        <b style="color:#b91c1c;">🚨 red</b> — so a lost check never gets paid twice just because the stop payment was forgotten.
+      </p>
+      <div id="lc-alert" style="display:none;margin-bottom:10px;"></div>
+      <div id="lc-watch" style="display:none;margin-bottom:10px;font-size:12.5px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;padding:8px 10px;"></div>
+      <div class="actions" style="margin-top:0;">
+        <button id="lc-add-btn" type="button">＋ Log a lost check</button>
+        <button id="lc-check-btn" type="button" class="btn-secondary">🔍 Check QuickBooks now</button>
+        <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px;"><input type="checkbox" id="lc-show-resolved" /> Show resolved</label>
+      </div>
+      <div id="lc-last" style="font-size:11.5px;color:var(--muted);margin:6px 0 8px;"></div>
+      <div id="lc-form" style="display:none;border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:12px;background:#fafbff;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;font-size:12px;">
+          <label>Check #<br><input id="lc-f-num" type="text" placeholder="e.g. 20520" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" /></label>
+          <label>Payee<br><input id="lc-f-payee" type="text" placeholder="Name on the check" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" /></label>
+          <label>Amount<br><input id="lc-f-amt" type="number" step="0.01" min="0" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" /></label>
+          <label>Check date<br><input id="lc-f-date" type="date" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" /></label>
+          <label>Replaced by<br><select id="lc-f-method" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;">
+            <option value="none">Not replaced yet</option><option value="check">New check</option><option value="zelle">Zelle</option><option value="ach">ACH / direct deposit</option><option value="other">Other</option></select></label>
+          <label>Replacement ref<br><input id="lc-f-ref" type="text" placeholder="New check # / Zelle confirmation" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" /></label>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:18px;"><input id="lc-f-stop" type="checkbox" /> Stop payment already placed</label>
+          <label>Notes<br><input id="lc-f-notes" type="text" style="width:100%;padding:6px 8px;border:1px solid var(--border);border-radius:6px;" /></label>
+        </div>
+        <div class="actions" style="margin-top:10px;">
+          <button id="lc-save-btn" type="button">Save</button>
+          <button id="lc-cancel-btn" type="button" class="btn-secondary">Cancel</button>
+        </div>
+      </div>
+      <div class="discrep-table-wrap" style="max-height:520px;">
+        <table class="discrep" id="lc-table"></table>
+      </div>
+    </div>
+
+
     <div class="card">
       <h3>Wise Export</h3>
       <p style="font-size:13px;color:var(--muted);margin:0 0 8px;">
@@ -18564,7 +18605,171 @@ function maybeInitExpenses() {
   if (currentRole === "admin") EXP.init();
   if (currentRole === "admin") EDOC.init();
 }
+// ══════════════════════════════════════════════════════════════════
+// 🚫 LOST — Lost Check Monitor (Finance → Payroll). Table lost_checks
+// (migration 110); the QuickBooks lookup runs server-side in the edge
+// function lost-check-monitor (read-only, uses the Collections QB link).
+// ══════════════════════════════════════════════════════════════════
+const LOST = (() => {
+  let inited = false, list = [], busy = false;
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const money = n => "$" + (Number(n) || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const mdy = d => d ? (String(d).slice(5, 7) + "/" + String(d).slice(8, 10) + "/" + String(d).slice(0, 4)) : "";
+  const METHOD = { none: "Not replaced yet", check: "New check", zelle: "Zelle", ach: "ACH", other: "Other" };
+  const last4 = n => String(n || "").replace(/\D+/g, "").slice(-4);
+
+  function init() {
+    if (inited) return;
+    inited = true;
+    $("lc-add-btn").addEventListener("click", () => { $("lc-form").style.display = "block"; $("lc-f-num").focus(); });
+    $("lc-cancel-btn").addEventListener("click", () => { $("lc-form").style.display = "none"; });
+    $("lc-save-btn").addEventListener("click", save);
+    $("lc-check-btn").addEventListener("click", () => check(false));
+    $("lc-show-resolved").addEventListener("change", render);
+    $("lc-table").addEventListener("click", onClick);
+    load(true);
+  }
+
+  async function load(autoCheck) {
+    const { data, error } = await db.from("lost_checks").select("*").order("created_at", { ascending: false }).limit(1000);
+    if (error) {
+      $("lc-table").innerHTML = `<tbody><tr><td style="color:#b45309;">⚠ Not set up yet — run migration <code>110_lost_checks.sql</code>. (${esc(error.message)})</td></tr></tbody>`;
+      return;
+    }
+    list = data || [];
+    render();
+    // Auto-check once per page visit when anything is being watched and the
+    // last check is older than 6 hours.
+    const open = list.filter(r => r.status !== "resolved");
+    const newest = open.map(r => r.last_checked_at).filter(Boolean).sort().pop();
+    if (autoCheck && open.length && (!newest || Date.now() - new Date(newest).getTime() > 6 * 3600 * 1000)) check(true);
+  }
+
+  function badge(r) {
+    const d = r.qb_detail || {};
+    switch (r.qb_status) {
+      case "cleared":   return `<span style="color:#b91c1c;font-weight:800;">🚨 CLEARED in QB${d.date ? " " + esc(mdy(d.date)) : ""}</span><br><span style="font-size:11px;color:#b91c1c;">${esc(d.type || "")} ${d.num ? "#" + esc(d.num) : ""} — likely cashed</span>`;
+      case "possible":  return `<span style="color:#b45309;font-weight:800;">⚠ Possible match</span><br><span style="font-size:11px;color:#92400e;">${esc(mdy(d.date))} ${esc(d.type || "")} ${esc(money(Math.abs(d.amount)))} ${esc(d.memo || d.name || "")}</span>`;
+      case "uncleared": return `<span style="color:#15803d;font-weight:700;">✓ Not cashed</span><br><span style="font-size:11px;color:var(--muted);">still uncleared in QB</span>`;
+      case "not_found": return `<span style="color:#64748b;font-weight:700;">? Not found in QB</span><br><span style="font-size:11px;color:var(--muted);">check # / date in QB?</span>`;
+      case "error":     return `<span style="color:#b91c1c;">✗ Check failed</span><br><span style="font-size:11px;color:var(--muted);">${esc(d.error || "")}</span>`;
+      default:          return `<span style="color:var(--muted);">— not checked yet</span>`;
+    }
+  }
+
+  function render() {
+    const showResolved = $("lc-show-resolved").checked;
+    const rows = list.filter(r => showResolved || r.status !== "resolved");
+    const alerts = list.filter(r => r.status === "alert");
+    const watching = list.filter(r => r.status !== "resolved");
+
+    $("lc-alert").style.display = alerts.length ? "block" : "none";
+    $("lc-alert").innerHTML = alerts.length ? `<div style="background:#fef2f2;border:1.5px solid #fca5a5;border-radius:8px;padding:9px 12px;color:#991b1b;font-size:13px;font-weight:700;">
+      🚨 ${alerts.length} lost check${alerts.length === 1 ? "" : "s"} may have been cashed: ${alerts.map(r => "#" + esc(r.check_number) + " " + esc(r.payee) + " " + money(r.amount)).join(" · ")}.
+      <div style="font-weight:600;font-size:12px;margin-top:3px;">Check the bank and the replacement right away. Mark ✓ Resolved once handled.</div></div>` : "";
+
+    $("lc-watch").style.display = watching.length ? "block" : "none";
+    $("lc-watch").innerHTML = watching.length ? `<b>For QB Banking → "For review":</b> do <u>not</u> Match these if they show up — the check was reported lost:
+      ${watching.map(r => `<b>CHECK # X${esc(last4(r.check_number))}</b> (${money(r.amount)})`).join(", ")}` : "";
+
+    const newest = list.map(r => r.last_checked_at).filter(Boolean).sort().pop();
+    $("lc-last").textContent = newest ? "Last checked against QuickBooks: " + new Date(newest).toLocaleString() : "";
+
+    let html = `<thead><tr><th>Check #</th><th>Payee</th><th style="text-align:right;">Amount</th><th>Check date</th><th>Reported lost</th><th>Replaced by</th><th>Stop payment</th><th>QuickBooks</th><th></th></tr></thead><tbody>`;
+    rows.forEach(r => {
+      const red = r.status === "alert";
+      html += `<tr style="${red ? "background:#fef2f2;" : r.status === "resolved" ? "color:#94a3b8;" : ""}">
+        <td><b>${esc(r.check_number)}</b></td>
+        <td>${esc(r.payee)}${r.notes ? `<br><span style="font-size:11px;color:var(--muted);">${esc(r.notes)}</span>` : ""}</td>
+        <td style="text-align:right;font-weight:700;">${money(r.amount)}</td>
+        <td>${mdy(r.issue_date)}</td>
+        <td>${mdy(r.reported_lost_on)}</td>
+        <td>${esc(METHOD[r.replacement_method] || r.replacement_method)}${r.replacement_ref ? `<br><span style="font-size:11px;color:var(--muted);">${esc(r.replacement_ref)}</span>` : ""}</td>
+        <td>${r.stop_placed ? `✓ Placed${r.stop_placed_on ? " " + mdy(r.stop_placed_on) : ""}` : `<span style="color:#b45309;font-weight:700;">Not placed</span> <button type="button" data-stop="${esc(r.id)}" style="font-size:11px;padding:2px 7px;">Mark placed</button>`}</td>
+        <td>${badge(r)}</td>
+        <td style="white-space:nowrap;">${r.status === "resolved"
+          ? `<button type="button" data-reopen="${esc(r.id)}" style="font-size:11px;padding:2px 7px;">↺ Watch again</button>`
+          : `<button type="button" data-resolve="${esc(r.id)}" title="Stop watching — handled (stop confirmed, or the original was returned / voided)" style="font-size:11px;padding:2px 7px;">✓ Resolved</button>`}</td>
+      </tr>`;
+    });
+    if (!rows.length) html += `<tr><td colspan="9" style="color:var(--muted);">No lost checks logged.</td></tr>`;
+    $("lc-table").innerHTML = html + "</tbody>";
+  }
+
+  async function save() {
+    const num = $("lc-f-num").value.trim(), payee = $("lc-f-payee").value.trim();
+    const amount = Number($("lc-f-amt").value), date = $("lc-f-date").value;
+    if (!num || !payee || !(amount > 0) || !date) { showToast("Check #, payee, amount and check date are required.", "error"); return; }
+    const stop = $("lc-f-stop").checked;
+    const row = { check_number: num, payee, amount, issue_date: date,
+      replacement_method: $("lc-f-method").value, replacement_ref: $("lc-f-ref").value.trim() || null,
+      stop_placed: stop, stop_placed_on: stop ? new Date().toISOString().slice(0, 10) : null,
+      notes: $("lc-f-notes").value.trim() || null };
+    $("lc-save-btn").disabled = true;
+    const { error } = await db.from("lost_checks").insert(row);
+    $("lc-save-btn").disabled = false;
+    if (error) { showToast("Couldn't save: " + error.message, "error"); return; }
+    ["lc-f-num", "lc-f-payee", "lc-f-amt", "lc-f-date", "lc-f-ref", "lc-f-notes"].forEach(id => { $(id).value = ""; });
+    $("lc-f-method").value = "none"; $("lc-f-stop").checked = false;
+    $("lc-form").style.display = "none";
+    showToast("Lost check #" + num + " logged — checking QuickBooks…");
+    await load(false);
+    check(true);
+  }
+
+  async function update(id, patch) {
+    const { error } = await db.from("lost_checks").update(patch).eq("id", id);
+    if (error) { showToast("Couldn't save: " + error.message, "error"); return; }
+    await load(false);
+  }
+
+  function onClick(e) {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.stop) update(b.dataset.stop, { stop_placed: true, stop_placed_on: new Date().toISOString().slice(0, 10) });
+    else if (b.dataset.resolve) update(b.dataset.resolve, { status: "resolved", resolved_at: new Date().toISOString() });
+    else if (b.dataset.reopen) update(b.dataset.reopen, { status: "watching", resolved_at: null, alerted_at: null });
+  }
+
+  async function check(quiet) {
+    if (busy) return;
+    busy = true;
+    const btn = $("lc-check-btn");
+    btn.disabled = true; btn.textContent = "⏳ Checking…";
+    try {
+      const { data, error } = await db.functions.invoke("lost-check-monitor", { body: {} });
+      let msg = error ? (error.message || String(error)) : (data && data.error) || "";
+      if (error) { try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (x) {} }
+      if (msg) throw new Error(msg);
+      if (!quiet || data.alerts) showToast(data.alerts ? `🚨 ${data.alerts} lost check(s) show as cleared in QuickBooks!` : `✓ Checked ${data.checked} lost check(s) — none cashed.`, data.alerts ? "error" : undefined);
+    } catch (e) {
+      if (!quiet) showToast("QuickBooks check failed: " + (e.message || e), "error");
+    }
+    btn.disabled = false; btn.textContent = "🔍 Check QuickBooks now";
+    busy = false;
+    await load(false);
+    updateTabBadge();
+  }
+
+  // 🚨 on the Payroll tab when any lost check is in alert.
+  async function updateTabBadge() {
+    const { count, error } = await db.from("lost_checks").select("id", { count: "exact", head: true }).eq("status", "alert");
+    const tab = document.querySelector('button[data-view="payroll"]');
+    if (!tab || error) return;
+    let b = tab.querySelector(".lc-tab-badge");
+    if (count > 0) {
+      if (!b) { b = document.createElement("span"); b.className = "lc-tab-badge"; b.style.cssText = "margin-left:5px;background:#dc2626;color:#fff;border-radius:9px;padding:0 6px;font-size:10.5px;font-weight:800;"; tab.appendChild(b); }
+      b.textContent = "🚨 " + count;
+      b.title = count + " lost check(s) may have been cashed";
+    } else if (b) b.remove();
+  }
+
+  return { init, updateTabBadge };
+})();
+
 function maybeInitPayroll() {
+  if (currentRole === "admin") LOST.init();
   if (currentRole === "admin") cprPayRatesInit();
 }
 function maybeInitRenewals() {
@@ -18589,13 +18794,14 @@ launchApp = async function(user) {
     // Returning from Intuit's Connect-QuickBooks consent page
     // (?code=…&state=…&realmId=…) — finish the link, land on Billing.
     try { if (await COLL.handleReturn()) return; } catch (e) { console.warn("[COLL] return", e); }
+    try { LOST.updateTabBadge(); } catch (e) { /* migration 110 not run yet */ }
     // If URL deep-links to billing or qbtools, init the right modules immediately
     const params = new URLSearchParams(location.search);
     const v = params.get("view") || "landing";
     if (v === "billing")  { COLL.init(); VDR.init(); IIF.init(); ATTACH.init(); }
     if (v === "qbtools")  { BANK.init(); HIST.init(); QBCUST.init(); PARK.init(); }
     if (v === "expenses") { EXP.init(); EDOC.init(); }
-    if (v === "payroll")  { cprPayRatesInit(); }
+    if (v === "payroll")  { LOST.init(); cprPayRatesInit(); }
     if (v === "renewals") { RENEW.init(); }
   }
 };
