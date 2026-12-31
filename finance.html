@@ -1960,6 +1960,8 @@
     <div class="card">
       <h3>⑤ Attachments Bundler (SaaSant zip)</h3>
       <p style="font-size:12.5px;color:var(--muted);margin:0 0 12px;">
+        <strong>⚡ Load from QuickBooks</strong> to get this pay period's invoice
+        checklist straight from QB, or use the .iif as before.
         Bundles TB invoice <code>.pdf</code> prints with the SaaSant-required
         Excel index so accounting can attach the source invoice to each
         QuickBooks invoice after import. Drop the
@@ -1968,6 +1970,14 @@
         filename and downloads a <code>.zip</code> ready to upload via
         SaaSant → Upload Attachment.
       </p>
+
+      <div id="attach-qb-bar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px;padding:10px 12px;border:1px solid #c3d9ff;border-radius:10px;background:#f0f6ff;">
+        <button id="attach-qb-load" type="button">⚡ Load from QuickBooks</button>
+        <button id="attach-qb-prev" type="button" class="btn-secondary" title="Previous pay period" style="padding:6px 10px;">◀</button>
+        <span id="attach-qb-period" style="font-size:12.5px;font-weight:700;color:#1e3a8a;min-width:170px;text-align:center;"></span>
+        <button id="attach-qb-next" type="button" class="btn-secondary" title="Next pay period" style="padding:6px 10px;">▶</button>
+        <span style="font-size:11.5px;color:var(--muted);flex:1;min-width:220px;">Every invoice dated <em>or</em> created in this pay period, all agencies — no .iif needed. Invoices QuickBooks already emailed are ticked automatically.</span>
+      </div>
 
       <div style="display:flex;gap:14px;flex-wrap:wrap;">
         <label class="dropzone" id="attach-iif-dropzone" for="attach-iif-input" style="flex:1;min-width:260px;">
@@ -12266,6 +12276,8 @@ const ATTACH = (() => {
   let agencySentViaByLoose = null;    // looser key (HH stopwords stripped) → sent_via; fallback match
   let sentChecks = {};                // invoice# → true once the user has sent it in QB (manual checkoff)
   let restoredPdfCount = 0;           // PDF count from a restored session (the File objects aren't kept)
+  let qbInfo = {};                    // invoice# → {total, balance, email_status, bill_email, txn_date} when loaded from QuickBooks
+  let qbPeriodOffset = 0;             // 0 = current pay period, -1 = previous, …
   const LS_KEY = "dcs_finance_attach_state_v1";
 
   function escHtml(s) {
@@ -12378,7 +12390,7 @@ const ATTACH = (() => {
         unmatchedInv, unmatchedPdf,
         pdfCount:     pdfFiles.length || restoredPdfCount,
         customer:     Array.from(customerByInvoice.entries()),
-        sentChecks
+        sentChecks, qbInfo
       }));
     } catch (e) { /* quota / storage disabled — non-fatal */ }
   }
@@ -12394,6 +12406,7 @@ const ATTACH = (() => {
     restoredPdfCount = snap.pdfCount || 0;
     customerByInvoice = new Map(snap.customer || []);
     sentChecks       = snap.sentChecks || {};
+    qbInfo           = snap.qbInfo || {};
     if (iifFilename) {
       const t = document.getElementById("attach-iif-title"); if (t) t.textContent = "🧾 " + iifFilename;
       const s = document.getElementById("attach-iif-sub");   if (s) s.textContent = `${invoiceNumbers.length} invoice numbers extracted`;
@@ -12478,7 +12491,7 @@ const ATTACH = (() => {
     // Stat strip — invoices · PDFs · matched · unmatched (match the existing
     // .stat-pill / .lbl / .val structure VDR + IIF use).
     stats.innerHTML =
-      `<div class="stat-pill"><div class="lbl">Invoices in IIF</div><div class="val">${invoiceNumbers.length}</div></div>` +
+      `<div class="stat-pill"><div class="lbl">${Object.keys(qbInfo).length ? "Invoices from QB" : "Invoices in IIF"}</div><div class="val">${invoiceNumbers.length}</div></div>` +
       `<div class="stat-pill"><div class="lbl">PDFs dropped</div><div class="val">${pdfFiles.length || restoredPdfCount}</div></div>` +
       `<div class="stat-pill ${matched.length ? 'ok' : ''}"><div class="lbl">Matched</div><div class="val">${matched.length}</div></div>` +
       (unmatchedInv.length ? `<div class="stat-pill flag"><div class="lbl">No PDF for invoice</div><div class="val">${unmatchedInv.length}</div></div>` : "") +
@@ -12514,7 +12527,16 @@ const ATTACH = (() => {
         ? `<span style="display:inline-block;padding:1px 8px;border-radius:999px;background:#e0ecff;color:#1e3a8a;border:1px solid #c3d9ff;font-size:11px;font-weight:600;">${escHtml(sv)}</span>`
         : `<span style="color:#94a3b8;">—</span>`;
     };
-    const agencyOf = (inv) => escHtml(customerByInvoice.get(inv) || "—");
+    const money = (n) => "$" + Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const agencyOf = (inv) => {
+      const base = escHtml(customerByInvoice.get(inv) || "—");
+      const q = qbInfo[inv];
+      if (!q) return base;
+      const mail = q.email_status === "EmailSent"
+        ? `<span title="QuickBooks emailed this invoice" style="color:#15803d;font-weight:600;">📧 emailed</span>`
+        : `<span title="${q.bill_email ? "Billing email: " + escHtml(q.bill_email) : "No billing email on this customer in QB"}" style="color:#b45309;font-weight:600;">✉ not sent${q.bill_email ? "" : " · no email"}</span>`;
+      return `${base}<div style="font-size:11px;color:var(--muted);">${money(q.total)} · ${escHtml(q.txn_date || "")} · ${mail}</div>`;
+    };
     const rowStyle = (inv, base) => sentChecks[inv] ? base + "background:#dcfce7;" : base;
     const numStyle = (inv) => sentChecks[inv] ? ' style="text-decoration:line-through;color:#16a34a;"' : "";
     const sentCell = (inv) => `<td style="text-align:center;"><input type="checkbox" data-inv="${escHtml(inv)}" ${sentChecks[inv] ? "checked" : ""} title="Check when you've sent this invoice in QuickBooks"></td>`;
@@ -12558,6 +12580,7 @@ const ATTACH = (() => {
     setStatus("Parsing IIF…");
     try {
       iifFilename = file.name;
+      qbInfo = {};
       invoiceNumbers = await parseIifForInvoiceNumbers(file);
       await ensureAgencyContracts();   // for the Sent Via reference (non-fatal)
       document.getElementById("attach-iif-sub").textContent = `${invoiceNumbers.length} invoice numbers extracted`;
@@ -12630,11 +12653,71 @@ const ATTACH = (() => {
     }
   }
 
+  // ── ⚡ Load from QuickBooks — replaces the .iif step. Pulls every invoice
+  //    dated OR created in the chosen bi-weekly pay period (all agencies,
+  //    any balance) through the read-only qb-invoices edge function. ──
+  function qbPeriod() {
+    const cur = getCurrentPayPeriod();
+    const DAY = 86400000;
+    const start = new Date(cur.start.getTime() + qbPeriodOffset * 14 * DAY);
+    const end   = new Date(start.getTime() + 14 * DAY - 1);
+    return { start, end, startIso: start.toISOString().slice(0, 10), endIso: end.toISOString().slice(0, 10) };
+  }
+  function renderQbPeriod() {
+    const el = document.getElementById("attach-qb-period");
+    if (!el) return;
+    const p = qbPeriod();
+    const md = (d) => d.toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
+    el.textContent = `${md(p.start)} – ${md(p.end)}${qbPeriodOffset === 0 ? " (current)" : ""}`;
+    const nx = document.getElementById("attach-qb-next");
+    if (nx) nx.disabled = qbPeriodOffset >= 0;
+  }
+  async function loadFromQb() {
+    const btn = document.getElementById("attach-qb-load");
+    const p = qbPeriod();
+    if (invoiceNumbers.length && Object.keys(sentChecks).length && !confirm("Replace the current list? Ticks for invoices that are still in the new list are kept.")) return;
+    if (btn) { btn.disabled = true; btn.textContent = "⏳ Loading…"; }
+    setStatus(`Loading invoices for ${p.startIso} → ${p.endIso} from QuickBooks…`);
+    try {
+      const { data, error } = await db.functions.invoke("qb-invoices", { body: { start: p.startIso, end: p.endIso } });
+      if (error) {
+        let msg = error.message || String(error);
+        try { const j = await error.context.json(); if (j && j.error) msg = j.error; } catch (e) {}
+        throw new Error(msg);
+      }
+      if (data && data.error) throw new Error(data.error);
+      const list = (data && data.invoices) || [];
+      const keep = sentChecks;
+      invoiceNumbers = []; customerByInvoice = new Map(); qbInfo = {}; sentChecks = {};
+      list.forEach(r => {
+        const num = String(r.num || "").trim() || ("QB#" + r.id);
+        if (qbInfo[num]) return;
+        invoiceNumbers.push(num);
+        if (r.customer) customerByInvoice.set(num, r.customer);
+        qbInfo[num] = { total: r.total, balance: r.balance, email_status: r.email_status, bill_email: r.bill_email, txn_date: r.txn_date };
+        if (keep[num] || r.email_status === "EmailSent") sentChecks[num] = true;
+      });
+      iifFilename = `QuickBooks · ${p.startIso} → ${p.endIso}`;
+      await ensureAgencyContracts();
+      const t = document.getElementById("attach-iif-title"); if (t) t.textContent = "⚡ " + iifFilename;
+      const s2 = document.getElementById("attach-iif-sub");  if (s2) s2.textContent = `${invoiceNumbers.length} invoices loaded from QuickBooks`;
+      const emailed = list.filter(r => r.email_status === "EmailSent").length;
+      setStatus(`✓ ${invoiceNumbers.length} invoice(s) from QuickBooks · ${emailed} already emailed by QB`, "ok");
+      recompute();
+    } catch (e) {
+      console.error("[ATTACH] QB load failed:", e);
+      const m = String(e.message || e);
+      setStatus("✗ QuickBooks load failed: " + (/not found|404|Failed to send/i.test(m) ? m + " — is the qb-invoices edge function deployed?" : m), "error");
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = "⚡ Load from QuickBooks"; }
+    }
+  }
+
   function resetUI() {
     invoiceNumbers = []; pdfFiles = []; matched = [];
     unmatchedInv = []; unmatchedPdf = []; iifFilename = "";
     customerByInvoice = new Map();
-    sentChecks = {}; restoredPdfCount = 0;
+    sentChecks = {}; restoredPdfCount = 0; qbInfo = {};
     try { localStorage.removeItem(LS_KEY); } catch (e) {}
     const hud = document.getElementById("attach-sentvia-hud");
     if (hud) { hud.style.display = "none"; hud.innerHTML = ""; }
@@ -12675,6 +12758,14 @@ const ATTACH = (() => {
       e.preventDefault(); pdfDz.classList.remove("dragover");
       if (e.dataTransfer.files && e.dataTransfer.files.length) handlePdfFiles(e.dataTransfer.files);
     });
+
+    const qbLoad = document.getElementById("attach-qb-load");
+    if (qbLoad) {
+      qbLoad.addEventListener("click", loadFromQb);
+      document.getElementById("attach-qb-prev").addEventListener("click", () => { qbPeriodOffset--; renderQbPeriod(); });
+      document.getElementById("attach-qb-next").addEventListener("click", () => { if (qbPeriodOffset < 0) qbPeriodOffset++; renderQbPeriod(); });
+      renderQbPeriod();
+    }
 
     document.getElementById("attach-download-btn").addEventListener("click", buildSaasantZip);
     document.getElementById("attach-reset-btn").addEventListener("click", resetUI);
